@@ -17,6 +17,17 @@ Keyframe guards (both runs, --no-guard switches them off for the ablation):
                     in the time since (1.5 m/s, 240 deg/s, a physical prior, never ground truth)
                     counts as lost, whatever its match ratio; coasting slows down
 
+Motion check (step 8, masked run only, --no-motion switches it off for the ablation):
+    P(moving) of every tracked object starts at its class prior and is updated each frame from
+    the depth change against a frame ~5 back (warped with the estimated poses): a still person
+    is given back, moving regions no detection covers ("depth blobs") are masked. When the
+    verdict changes the mask, the frame is tracked a second time (src/detection/motion_check.py)
+
+Occlusion handling (masked run only, --no-occlusion switches it off for the ablation):
+    keyframe edge points that land inside the current frame's removed-object region (+4 px)
+    are left out of tracking and window optimisation, instead of being pulled to whatever
+    edge is nearest there (their own edge is hidden behind the object or was masked away)
+
 Usage (from the project root):
     conda run -n 312ml python -m src.run_masked_dtvo                 -> dataset selector window
     conda run -n 312ml python -m src.run_masked_dtvo datasets/bonn/rgbd_bonn_balloon [more ...]
@@ -26,6 +37,9 @@ Usage (from the project root):
              --min-prior P           mask objects with prior >= P (default 0.3 = "suspect")
              --no-baseline           don't run plain DTVO for comparison (half the VO time)
              --no-guard              guards off (edge budget, keyframe check, shift check, speed limit)
+             --no-occlusion          keyframe points behind masked objects still get residuals
+             --no-motion             no motion check: mask by class prior alone
+             --no-blobs              motion check without masking undetected moving regions
              --max-speed M --max-turn D   speed limit in m/s and deg/s (default 1.5, 240)
              --no-mapping            tracking only (both runs)
              --no-weights            plain alignment (both runs)
@@ -78,9 +92,10 @@ from src.common.run_dir import RunDir  # noqa: E402
 from src.common.video import VideoSink  # noqa: E402
 from src.detection.detector import MODE_LABELS, MODES, Detector, IoUTracker  # noqa: E402
 from src.detection.masking import MovingObjectMask  # noqa: E402
+from src.detection.motion_check import MotionCheck, MotionConfig  # noqa: E402
 from src.detection.priors import DEFAULT_PRIOR, SUSPECT_THRESHOLD, is_suspect  # noqa: E402
 from src.dtvo.evaluation import evaluate, load_groundtruth, write_tum  # noqa: E402
-from src.dtvo.system import DTVO, DTVOConfig  # noqa: E402
+from src.dtvo.system import BEST_MASKED_TRACK, DTVO, DTVOConfig, best_masked_config  # noqa: E402
 from src.dtvo.visualise import (GRID, INK, MUTED, RUN_COLOURS, TrajectoryPanel, compose_video,  # noqa: E402
                                 plot_evaluation, tracking_overlay)
 from src.run_detection import OBJ_COLS, stats, write_prior_table  # noqa: E402
@@ -94,7 +109,9 @@ FRAME_COLS = ["frame", "timestamp", "edges", "edges_used", "masked_edges", "x_ma
               "ba_rejected", "too_fast", "hypothesis", "matched_edges", "pos_err_m",
               "baseline_keyframe_id", "baseline_lost", "baseline_kf_refused", "baseline_ba_rejected",
               "baseline_matched_edges", "baseline_pos_err_m",
-              "ms_detect", "ms_mask", "ms_associate", "ms_vo", "ms_baseline"]
+              "ms_detect", "ms_mask", "ms_associate", "ms_vo", "ms_baseline",
+              "motion_checked", "motion_skipped", "scene_changed_frac", "retracked", "blob_px",
+              "blob_masked", "still_suspects"]
 
 
 def guard_off(cfg: DTVOConfig):
@@ -170,10 +187,15 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
     cfg.track.weighted = not args.no_weights
     if args.no_guard:
         guard_off(cfg)
+    cfg.track.occlusion_mask = not args.no_occlusion   # only matters with an edge filter
     if args.max_speed is not None:
         cfg.keyframe.max_speed_mps = args.max_speed
     if args.max_turn is not None:
         cfg.keyframe.max_turn_dps = args.max_turn
+    # plain DTVO stays the paper's tracking; masked DTVO uses the benchmark's best tracking
+    # (8-bin oriented DT + depth ICP term + grid edge selection) unless --paper-tracking
+    cfg_plain = cfg
+    cfg = cfg if args.paper_tracking else best_masked_config(cfg_plain)
     end = len(seq) if args.frames <= 0 else min(len(seq), args.start + args.frames)
     print(f"{seq_dir.name}: {len(seq)} frames, running masked DTVO"
           f"{'' if args.no_baseline else ' and plain DTVO'} on {args.start}..{end - 1}")
@@ -185,17 +207,19 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
     overlay_sink = None
 
     detector.tracker = IoUTracker()
-    masker = MovingObjectMask(detector, args.min_prior, cfg.edges)
+    masker = MovingObjectMask(detector, args.min_prior, cfg.edges,
+                              motion=None if args.no_motion else MotionCheck(MotionConfig(blobs=not args.no_blobs)))
     vo = DTVO(seq.camera, cfg)
-    base = None if args.no_baseline else DTVO(seq.camera, cfg)
+    base = None if args.no_baseline else DTVO(seq.camera, cfg_plain)
 
     obj_file = open(out_dir / "objects.csv", "w", newline="")
     obj_writer = csv.writer(obj_file)
-    obj_writer.writerow(OBJ_COLS + ["masked", "unmasked"])
+    obj_writer.writerow(OBJ_COLS + ["masked", "unmasked", "p_moving", "changed_frac"])
     rows = []
     acc = {"x_suspect": [], "x_any": [], "x_masked": [], "n_det": [], "n_suspect": [], "n_masked": [],
            "ms": Counter(), "src": Counter(), "cls_masked": Counter(), "cls_all": Counter(),
-           "masked_ids": set()}
+           "masked_ids": set(), "checked": 0, "skip": Counter(), "retracked": 0, "blob_frames": 0,
+           "still": [], "scene": []}
     t_vo = t_base = t_video = 0.0
     t_start = time.perf_counter()
     t0_seq = seq.frames[args.start][0]
@@ -214,6 +238,18 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
         dets, masks, split = masker.dets, masker.masks, masker.split
         kept = {masker.layer_det[j] for j in vo.debug.kept_layers}
         mk = [i in kept for i in range(len(dets))]                    # edges actually left out
+        blob_masked = -1 in kept                                      # depth blob layer applied
+        mres = masker.motion_res
+        # suspects (prior >= min_prior) the motion check judged still -> their edges are used
+        still = sum(d.prior >= args.min_prior and not m for d, m in zip(dets, masker.masked))
+        acc["checked"] += int(mres.checked)
+        if mres.skipped:
+            acc["skip"][mres.skipped] += 1
+        acc["retracked"] += int(masker.retracked)
+        acc["blob_frames"] += int(blob_masked)
+        acc["still"].append(still)
+        if mres.checked:
+            acc["scene"].append(mres.scene_frac)
         given_back = [m and not k for m, k in zip(masker.masked, mk)]  # masked, then given back
         r = vo.records[-1]
         rb = base.records[-1] if base is not None else None
@@ -241,18 +277,24 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
                                                             int(rb.ba_rejected)]),
                      "" if rb is None else f"{rb.inlier_ratio:.4f}", "",
                      f"{masker.ms['detect']:.2f}", f"{masker.ms['mask']:.2f}", f"{masker.ms['associate']:.2f}",
-                     f"{1000 * (tb - ta):.2f}", f"{1000 * (tc - tb):.2f}" if base is not None else ""])
+                     f"{1000 * (tb - ta):.2f}", f"{1000 * (tc - tb):.2f}" if base is not None else "",
+                     int(mres.checked), mres.skipped, f"{mres.scene_frac:.4f}", int(masker.retracked),
+                     mres.blob_px, int(blob_masked), still])
         for k, (d, m) in enumerate(zip(dets, masks)):
             obj_writer.writerow([i, f"{raw.timestamp:.6f}", d.track_id, d.class_name, f"{d.score:.3f}",
                                  d.prior, int(sus[k]), int(split.scene_tag[k]), *d.box, m.source,
                                  f"{m.z0:.3f}", f"{m.depth_coverage:.3f}", int(m.mask.sum()),
-                                 int(split.edges_per_object[k]), int(mk[k]), int(given_back[k])])
+                                 int(split.edges_per_object[k]), int(mk[k]), int(given_back[k]),
+                                 f"{masker.p_moving[k]:.3f}",
+                                 "" if mres.frac is None or np.isnan(mres.frac[k]) else f"{mres.frac[k]:.3f}"])
 
         if not args.no_video:
             tv = time.perf_counter()
             objects = [(m.mask, f"#{d.track_id} {d.class_name} P{d.prior:.1f}"
                         + ("" if m.source == "depth" else " fb"))
                        for d, m, k in zip(dets, masks, mk) if k]
+            if blob_masked and masker.blobs is not None:
+                objects.append((masker.blobs, "depth: moving"))
             img = tracking_overlay(vo.debug, i, len(vo.keyframes), objects=objects)
             if overlay_sink is None:   # near-lossless: it is re-encoded once more when composed
                 overlay_sink = VideoSink(overlay_tmp, img.shape[1], img.shape[0], fps_video, crf=12)
@@ -281,7 +323,7 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
     metrics = {
         "sequence": seq_dir.name, "frames": n, "detector": args.mode, "min_prior": args.min_prior,
         "masked_dtvo": vo_metrics(vo, t_vo, cfg),
-        "baseline_dtvo": vo_metrics(base, t_base, cfg) if base is not None else None,
+        "baseline_dtvo": vo_metrics(base, t_base, cfg_plain) if base is not None else None,
         "detection": {
             "x_masked": stats(acc["x_masked"]), "x_suspect": stats(acc["x_suspect"]), "x_any": stats(acc["x_any"]),
             "frames_with_masked_pct": 100 * float(np.mean(np.array(acc["n_masked"]) > 0)),
@@ -294,10 +336,19 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
             "masked_mask_sources": dict(acc["src"]),
             "masked_mask_sources_pct": {k: 100 * v / max(src_total, 1) for k, v in acc["src"].items()},
             "masked_class_counts": dict(acc["cls_masked"].most_common(30)),
+            "motion_check": None if masker.motion is None else {
+                "frames_checked_pct": 100 * acc["checked"] / n,
+                "frames_skipped": dict(acc["skip"]),
+                "frames_retracked_pct": 100 * acc["retracked"] / n,
+                "frames_with_blob_pct": 100 * acc["blob_frames"] / n,
+                "still_suspects_per_frame": float(np.mean(acc["still"])),
+                "scene_changed_frac": stats(acc["scene"]) if acc["scene"] else None,
+                "settings": vars(masker.motion.cfg)},
             "all_class_counts_top30": dict(acc["cls_all"].most_common(30)),
             "settings": {"suspect_threshold": SUSPECT_THRESHOLD, "default_prior": DEFAULT_PRIOR,
                          "detector": vars(detector.cfg), "mask": vars(masker.mcfg),
-                         "canny_min_high": cfg.edges.min_high},
+                         "canny_min_high": cfg.edges.min_high,
+                         "masked_tracking": "paper" if args.paper_tracking else BEST_MASKED_TRACK},
         },
     }
     m = metrics["masked_dtvo"]
@@ -349,7 +400,10 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
             print(f"masked vs plain: ATE {c['ate_rmse_m']:+.0f}%, start-aligned position "
                   f"{c['start_aligned_rmse_m']:+.0f}%, RPE {c['rpe_trans_m_per_s']:+.0f}% (negative = better)")
         variant = [v for v, on in (("no weighting", args.no_weights), ("no window optimisation", args.no_mapping),
-                                   ("keyframe guards off", args.no_guard)) if on]
+                                   ("keyframe guards off", args.no_guard),
+                                   ("no occlusion handling", args.no_occlusion),
+                                   ("no motion check", args.no_motion),
+                                   ("no depth blobs", args.no_blobs and not args.no_motion)) if on]
         title = (f"Masked DTVO ({MODE_LABELS[args.mode]}, prior >= {args.min_prior:g}) on {seq_dir.name}"
                  + (f" ({', '.join(variant)})" if variant else "")
                  + f"  -  ATE {ev.ate_rmse * 100:.1f} cm"
@@ -491,7 +545,8 @@ SUMMARY_COLS = ["sequence", "frames", "ate_masked_m", "ate_plain_m", "ate_change
                 "frames_with_masked_pct", "masked_per_frame", "fps_masked", "fps_plain",
                 "too_fast_masked", "too_fast_plain", "kf_refused_masked", "kf_refused_plain",
                 "ba_undone_masked", "ba_undone_plain",
-                "objects_unmasked"]
+                "objects_unmasked", "motion_checked_pct", "retracked_pct", "blob_frames_pct",
+                "still_suspects_per_frame"]
 
 
 def summary_row(m: dict) -> dict:
@@ -511,7 +566,10 @@ def summary_row(m: dict) -> dict:
             "too_fast_masked": a.get("frames_too_fast"), "too_fast_plain": b.get("frames_too_fast"),
             "kf_refused_masked": a.get("keyframes_refused"), "kf_refused_plain": b.get("keyframes_refused"),
             "ba_undone_masked": a.get("window_optimisations_rejected"),
-            "ba_undone_plain": b.get("window_optimisations_rejected"), "objects_unmasked": a.get("objects_unmasked")}
+            "ba_undone_plain": b.get("window_optimisations_rejected"), "objects_unmasked": a.get("objects_unmasked"),
+            **({k: (d.get("motion_check") or {}).get(src) for k, src in (
+                ("motion_checked_pct", "frames_checked_pct"), ("retracked_pct", "frames_retracked_pct"),
+                ("blob_frames_pct", "frames_with_blob_pct"), ("still_suspects_per_frame", "still_suspects_per_frame"))})}
 
 
 def write_summary(run_dir: Path):
@@ -566,8 +624,16 @@ def main():
                     help="mask objects whose class prior is at least this")
     ap.add_argument("--no-baseline", action="store_true", help="don't run plain DTVO alongside")
     ap.add_argument("--no-guard", action="store_true", help="keyframe guards off (ablation)")
+    ap.add_argument("--no-occlusion", action="store_true",
+                    help="don't leave out keyframe points hidden behind masked objects (ablation)")
+    ap.add_argument("--no-blobs", action="store_true",
+                    help="motion check judges detections only, no depth blobs (ablation)")
+    ap.add_argument("--no-motion", action="store_true",
+                    help="no depth motion check: mask by class prior alone (ablation)")
     ap.add_argument("--max-speed", type=float, default=None, help="speed limit, m/s (default 1.5)")
     ap.add_argument("--max-turn", type=float, default=None, help="turn-rate limit, deg/s (default 240)")
+    ap.add_argument("--paper-tracking", action="store_true",
+                    help="masked DTVO with the paper's tracking (no 8-bin DT / depth ICP / grid edge selection)")
     ap.add_argument("--no-mapping", action="store_true", help="disable sliding-window optimisation")
     ap.add_argument("--no-weights", action="store_true", help="disable weighted edge alignment")
     ap.add_argument("--no-show", action="store_true", help="don't open the plot window")

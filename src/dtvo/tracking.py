@@ -22,7 +22,7 @@ import numpy as np
 
 from ..common.dataset import Camera
 from ..common.edges import EdgeMap
-from ..common.preprocess import FrameLevel
+from ..common.preprocess import FrameLevel, kinect_depth_sigma
 from .se3 import orthonormalize, se3_exp
 
 N_TYPES = 5
@@ -40,6 +40,79 @@ class TrackConfig:
     min_inlier_ratio: float = 0.25     # below this the frame counts as "tracking lost"
     retry_inlier_ratio: float = 0.7    # below this, also optimise from the other hypotheses
     max_ref_points: int = 12000        # level-0 reference points (random subset if more)
+    # Occlusion handling for the edge filter (not in the paper): where the current frame's
+    # moving-object edges were removed, its DT map has no edges, so a keyframe's static point
+    # projected there (now hidden behind the object) would be pulled to some other edge.
+    # Such points are left out instead of paying a residual. Margin (full-resolution px) also
+    # covers points just outside the mask whose true edge was removed with it.
+    occlusion_mask: bool = True
+    mask_margin_px: float = 4.0
+    # A1a (Canny-VO style, not in DTVO): orientation-aware distance field. One DT per edge-
+    # direction bin, built from the edges of that bin and its two neighbours; a reference point
+    # reads the DT of its own direction (turned by the in-plane rotation of the motion), so it
+    # is not pulled to a nearby edge running the other way. 0 = off (plain DT).
+    oriented_bins: int = 0
+    # A1b (Kerl et al. 2013): robust loss. "huber" (paper) or "t" = Student-t weights whose
+    # scale is fitted to the residuals at the start of every pyramid level.
+    robust: str = "huber"
+    t_nu: float = 5.0
+    # A2 (EdgeVO-style appearance check, not in DTVO): at the start of every level each reference
+    # point is weighted by how well its keyframe gradient (direction, strength) matches the current
+    # image where it projects: |cos(angle diff)|^2 * exp(-log(strength ratio)^2 / (2 s^2)).
+    appearance: bool = False
+    appearance_sigma: float = 0.7      # s, on the log of the gradient-strength ratio
+    appearance_floor: float = 0.05     # weight never below this (a bad check must not delete a point)
+    # B6 (Li & Lee 2017 static point weighting, not in DTVO): every keyframe edge point carries a
+    # static weight in [0, 1] that scales it in tracking and window optimisation. It starts at 1
+    # (or 1 - P(moving) for objects kept softly, below) and after every tracked frame moves
+    # towards exp(-max(r - inlier_px, 0)^2 / (2 s^2)) of its residual r (running average, beta).
+    static_weights: bool = False
+    static_beta: float = 0.3
+    static_sigma_px: float = 2.0
+    # B6b: edge-filter layers with P(moving) below this are not removed but kept with a low
+    # starting static weight (0 = every layer is a hard mask, as without B6)
+    soft_below: float = 0.0
+    # A3 (joint edge + depth alignment, cf. Whelan / ElasticFusion; not in DTVO): keyframe depth
+    # points (icp_points per level, outside the masked region) are matched by projection to the
+    # current depth surface; their point-to-plane distance in Kinect-noise sigmas (Huber at
+    # icp_huber, capped at icp_cap) is added to the edge energy with weight icp_weight
+    # (1 = as much say as all edges together). 0 = off.
+    icp_weight: float = 0.0
+    # B7 (joint segmentation + odometry, cf. StaticFusion / DytanVO): up to this many rounds of
+    # pose -> motion check -> mask -> track again per frame, until the mask stops changing
+    # (1 = the single re-track of the motion check)
+    motion_iters: int = 1
+    icp_points: int = 3000
+    icp_huber: float = 1.5
+    icp_cap: float = 8.0
+    # S (plain-vs-masked selection, not in DTVO): besides the masked tracking, the frame is also
+    # tracked with every edge (plain DTVO: unmasked keyframe points against the unmasked DT map,
+    # Huber loss) and a depth check that neither tracker optimised picks the pose per frame.
+    #   "off" | "always" (both every frame) | "weak" (plain only when the masked one is lost or
+    #   matches fewer than select_weak_ratio of its edges)
+    # Judge: current depth pixels outside the masks are warped into the keyframe with each pose;
+    # cost = mean of min((dz / sigma)^2, trunc^2) over the pixels both poses can use, sigma =
+    # max(floor, k * Kinect sigma). Plain wins if its cost < (1 - select_margin) * masked cost.
+    select: str = "off"
+    select_weak_ratio: float = 0.7
+    select_margin: float = 0.05
+    select_level: int = 1
+    select_stride: int = 2
+    select_sigma_k: float = 2.0
+    select_floor_m: float = 0.01
+    select_trunc: float = 3.0
+    select_min_px: int = 500
+    # S + keyframe: when plain's pose is kept on a frame where the masked tracking was weak
+    # (lost or match < select_weak_ratio), that frame becomes a keyframe at once (if it can
+    # anchor one), so both trackers get a recent reference instead of falling behind together
+    select_kf: bool = False
+    # Edge selection (EdgeVO-style, not in DTVO): which level-0 keyframe edges become reference
+    # points. "random" = random subset of max_ref_points (DTVO here); "grid" = ref_points edges
+    # spread over a ref_cells grid, strongest image gradient first within each cell (round robin
+    # over the cells, so textured patches cannot crowd out the rest of the image)
+    ref_select: str = "random"
+    ref_points: int = 6000
+    ref_cells: tuple = (16, 12)
 
 
 # ----------------------------------------------------------------------------- DT maps
@@ -50,19 +123,161 @@ class DTMap:
     gy: np.ndarray         # d dist / dv
     inside: np.ndarray     # H x W bool, valid image content
     camera: Camera
+    blocked: np.ndarray | None = None   # H x W bool, edges removed by the edge filter (+ margin)
+    sgx: np.ndarray | None = None       # A2: image gradient of the current frame (Sobel)
+    sgy: np.ndarray | None = None
+    vtx: np.ndarray | None = None       # A3: H x W x 3 back-projected depth of the current frame
+    nrm: np.ndarray | None = None       # A3: H x W x 3 surface normals (0 where unknown)
+    odist: np.ndarray | None = None     # A1a: bins x H x W per-direction DT (None = plain DT only)
+    ogx: np.ndarray | None = None
+    ogy: np.ndarray | None = None
 
 
-def build_dt(edge_map: EdgeMap, level: FrameLevel) -> DTMap:
+def image_gradient(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    g = gray.astype(np.float32)
+    return cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+
+
+def edge_orientation(gray: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """Direction of the intensity gradient at edge pixels uv, in [0, pi) (polarity ignored)."""
+    gx, gy = image_gradient(gray)
+    return np.mod(np.arctan2(gy[uv[:, 1], uv[:, 0]], gx[uv[:, 1], uv[:, 0]]), np.pi)
+
+
+def edge_strength(gray: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    gx, gy = image_gradient(gray)
+    return np.hypot(gx[uv[:, 1], uv[:, 0]], gy[uv[:, 1], uv[:, 0]])
+
+
+def orientation_bin(theta: np.ndarray, bins: int) -> np.ndarray:
+    return (np.floor(np.mod(theta, np.pi) / (np.pi / bins)).astype(np.int64)) % bins
+
+
+def vertex_normal_maps(level: FrameLevel) -> tuple[np.ndarray, np.ndarray]:
+    """Back-projected depth and central-difference normals (0 where a neighbour is invalid or
+    the surface jumps)."""
+    cam = level.camera
+    h, w = level.depth.shape
+    z = np.where(level.valid, level.depth, 0.0).astype(np.float32)
+    uu, vv = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    V = np.dstack([(uu - cam.cx) / cam.fx * z, (vv - cam.cy) / cam.fy * z, z])
+    N = np.zeros_like(V)
+    dx = V[1:-1, 2:] - V[1:-1, :-2]
+    dy = V[2:, 1:-1] - V[:-2, 1:-1]
+    n = np.cross(dx, dy)
+    ln = np.linalg.norm(n, axis=2, keepdims=True)
+    zc = z[1:-1, 1:-1]
+    ok = ((z[1:-1, 2:] > 0) & (z[1:-1, :-2] > 0) & (z[2:, 1:-1] > 0) & (z[:-2, 1:-1] > 0) & (zc > 0)
+          & (np.abs(dx[..., 2]) < 0.1 * zc) & (np.abs(dy[..., 2]) < 0.1 * zc) & (ln[..., 0] > 1e-9))
+    n = n / np.maximum(ln, 1e-12)
+    n = np.where((n[..., 2:3] > 0), -n, n)        # face the camera
+    N[1:-1, 1:-1] = np.where(ok[..., None], n, 0.0)
+    return V, N
+
+
+def build_dt(edge_map: EdgeMap, level: FrameLevel, bins: int = 0, appearance: bool = False,
+             icp: bool = False) -> DTMap:
     """Distance transform of the edge image (Felzenszwalb & Huttenlocher exact L2 via OpenCV)."""
     dist = cv2.distanceTransform((~edge_map.mask).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
     # Pixels outside the valid image area must not attract points: their distance is computed
     # to edges inside anyway, which is what we want; we just reject projections landing there.
     gy, gx = np.gradient(dist)
-    return DTMap(dist, gx.astype(np.float32), gy.astype(np.float32), level.inside, level.camera)
+    dt = DTMap(dist, gx.astype(np.float32), gy.astype(np.float32), level.inside, level.camera)
+    if appearance:
+        dt.sgx, dt.sgy = image_gradient(level.gray)
+    if icp:
+        dt.vtx, dt.nrm = vertex_normal_maps(level)
+    if bins > 0:
+        h, w = dist.shape
+        uv = edge_map.uv
+        b = orientation_bin(edge_orientation(level.gray, uv), bins)
+        od = np.empty((bins, h, w), np.float32)
+        ogx, ogy = np.empty_like(od), np.empty_like(od)
+        for k in range(bins):
+            sel = (b == k) | (b == (k - 1) % bins) | (b == (k + 1) % bins)
+            m = np.ones((h, w), np.uint8)
+            m[uv[sel, 1], uv[sel, 0]] = 0
+            d = cv2.distanceTransform(m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            gyk, gxk = np.gradient(d)
+            od[k], ogx[k], ogy[k] = d, gxk, gyk
+        dt.odist, dt.ogx, dt.ogy = od, ogx, ogy
+    return dt
 
 
-def build_dt_pyramid(edge_maps: list[EdgeMap], levels: list[FrameLevel]) -> list[DTMap]:
-    return [build_dt(e, l) for e, l in zip(edge_maps, levels)]
+def build_dt_pyramid(edge_maps: list[EdgeMap], levels: list[FrameLevel], bins: int = 0,
+                     appearance: bool = False, icp: bool = False) -> list[DTMap]:
+    return [build_dt(e, l, bins, appearance, icp) for e, l in zip(edge_maps, levels)]
+
+
+def icp_terms(Pk: np.ndarray, T: np.ndarray, dt: DTMap, cfg: TrackConfig, with_jac: bool):
+    """A3: point-to-plane residuals (in Kinect sigmas) of keyframe depth points Pk at pose T,
+    projective association. Returns (r capped, ok) or (r, ok, J) with J = d r / d left twist."""
+    Pc = Pk @ T[:3, :3].T + T[:3, 3]
+    z = Pc[:, 2]
+    cam = dt.camera
+    h, w = dt.dist.shape
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = np.round(cam.fx * Pc[:, 0] / z + cam.cx)
+        v = np.round(cam.fy * Pc[:, 1] / z + cam.cy)
+    ok = (z > 0.1) & (u >= 0) & (v >= 0) & (u < w) & (v < h)
+    ui, vi = u[ok].astype(int), v[ok].astype(int)
+    n = dt.nrm[vi, ui].astype(np.float64)
+    q = dt.vtx[vi, ui].astype(np.float64)
+    good = np.linalg.norm(n, axis=1) > 0.5
+    if dt.blocked is not None:
+        good &= ~dt.blocked[vi, ui]
+    sig = kinect_depth_sigma(np.maximum(q[:, 2], 0.3))
+    r_ok = np.einsum("ij,ij->i", n, Pc[ok] - q) / sig
+    r = np.full(len(Pk), cfg.icp_cap)
+    okk = np.zeros(len(Pk), bool)
+    idx = np.flatnonzero(ok)[good]
+    r[idx] = np.minimum(np.abs(r_ok[good]), cfg.icp_cap) * np.sign(r_ok[good])
+    okk[idx] = np.abs(r_ok[good]) < cfg.icp_cap
+    if not with_jac:
+        return r, okk
+    J = np.zeros((len(Pk), 6))
+    nn = np.zeros((len(Pk), 3))
+    nn[idx] = n[good] / sig[good, None]
+    J[:, :3] = nn
+    J[:, 3:] = np.cross(Pc, nn)
+    return r, okk, J
+
+
+def icp_energy(Pk, T, dt, cfg) -> float:
+    if Pk is None or not len(Pk) or dt.nrm is None:
+        return 0.0
+    r, _ = icp_terms(Pk, T, dt, cfg, False)
+    return float(cfg.icp_weight * np.mean(huber_cost(r, cfg.icp_huber)))
+
+
+def block_dt_pyramid(dts: list[DTMap], drop: np.ndarray, margin_px: float):
+    """Mark on every level the image region whose edges the edge filter removed (full-resolution
+    mask `drop`, same "any pixel under it" rule as remove_edges_pyramid), grown by the margin."""
+    for k, dt in enumerate(dts):
+        h, w = dt.dist.shape
+        d = drop if drop.shape == (h, w) else cv2.resize(
+            drop.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA) > 0
+        r = int(round(margin_px / 2 ** k))
+        if r > 0:
+            d = cv2.dilate(d.astype(np.uint8), cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
+        dt.blocked = d
+
+
+def blocked_points(P: np.ndarray, T: np.ndarray, dt: DTMap) -> np.ndarray:
+    """True for points P (reference frame) that T warps into the DT map's blocked region."""
+    out = np.zeros(len(P), bool)
+    if dt.blocked is None or not len(P):
+        return out
+    Pc = P @ T[:3, :3].T + T[:3, 3]
+    z = Pc[:, 2]
+    h, w = dt.blocked.shape
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = np.round(dt.camera.fx * Pc[:, 0] / z + dt.camera.cx)
+        v = np.round(dt.camera.fy * Pc[:, 1] / z + dt.camera.cy)
+    ok = (z > 0.05) & (u >= 0) & (v >= 0) & (u < w) & (v < h)
+    out[ok] = dt.blocked[v[ok].astype(int), u[ok].astype(int)]
+    return out
 
 
 def bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -74,12 +289,26 @@ def bilinear(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
             + (1 - a) * b * img[v0 + 1, u0] + a * b * img[v0 + 1, u0 + 1])
 
 
-def project_and_sample(P: np.ndarray, T: np.ndarray, dt: DTMap, with_grad: bool):
+def bilinear_stack(st: np.ndarray, b: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """bilinear() on layer b[i] of a bins x H x W stack, per point."""
+    u0 = np.floor(u).astype(np.int32)
+    v0 = np.floor(v).astype(np.int32)
+    a, c = u - u0, v - v0
+    return ((1 - a) * (1 - c) * st[b, v0, u0] + a * (1 - c) * st[b, v0, u0 + 1]
+            + (1 - a) * c * st[b, v0 + 1, u0] + a * c * st[b, v0 + 1, u0 + 1])
+
+
+def project_and_sample(P: np.ndarray, T: np.ndarray, dt: DTMap, with_grad: bool,
+                       theta: np.ndarray | None = None):
     """Warp points P (N x 3, reference frame) by T (ref -> current) and read the DT there.
 
     Returns Pc (N x 3 in current frame), u, v, valid mask, residual (DT), and the
     DT gradient (gx, gy) if requested (only meaningful where valid).
+    theta: edge directions of P in the reference image; with an orientation-aware DT map
+    (A1a) each point reads the DT of its direction, turned by the in-plane rotation of T.
     """
+    if theta is not None and dt.odist is not None:
+        return _project_and_sample_oriented(P, T, dt, with_grad, theta)
     Pc = P @ T[:3, :3].T + T[:3, 3]
     z = Pc[:, 2]
     cam = dt.camera
@@ -97,6 +326,29 @@ def project_and_sample(P: np.ndarray, T: np.ndarray, dt: DTMap, with_grad: bool)
     gy = np.zeros(len(P))
     gx[valid] = bilinear(dt.gx, u[valid], v[valid])
     gy[valid] = bilinear(dt.gy, u[valid], v[valid])
+    return Pc, u, v, valid, r, gx, gy
+
+
+def _project_and_sample_oriented(P, T, dt, with_grad, theta):
+    Pc = P @ T[:3, :3].T + T[:3, 3]
+    z = Pc[:, 2]
+    cam = dt.camera
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = cam.fx * Pc[:, 0] / z + cam.cx
+        v = cam.fy * Pc[:, 1] / z + cam.cy
+    h, w = dt.dist.shape
+    valid = (z > 0.05) & (u >= 0) & (v >= 0) & (u < w - 1.001) & (v < h - 1.001)
+    valid[valid] = dt.inside[np.round(v[valid]).astype(int), np.round(u[valid]).astype(int)]
+    roll = np.arctan2(T[1, 0], T[0, 0])            # in-plane rotation of the image
+    b = orientation_bin(theta + roll, dt.odist.shape[0])
+    r = np.zeros(len(P), np.float64)
+    r[valid] = bilinear_stack(dt.odist, b[valid], u[valid], v[valid])
+    if not with_grad:
+        return Pc, u, v, valid, r
+    gx = np.zeros(len(P))
+    gy = np.zeros(len(P))
+    gx[valid] = bilinear_stack(dt.ogx, b[valid], u[valid], v[valid])
+    gy[valid] = bilinear_stack(dt.ogy, b[valid], u[valid], v[valid])
     return Pc, u, v, valid, r, gx, gy
 
 
@@ -124,6 +376,34 @@ def huber_weight(r: np.ndarray, k: float) -> np.ndarray:
 def huber_cost(r: np.ndarray, k: float) -> np.ndarray:
     a = np.abs(r)
     return np.where(a <= k, 0.5 * a * a, k * (a - 0.5 * k))
+
+
+def t_scale(r: np.ndarray, nu: float, iters: int = 5) -> float:
+    """Scale of a Student-t fit to residuals r (Kerl et al. 2013, iterated)."""
+    r = np.asarray(r, float)
+    if len(r) < 12:
+        return 1.0
+    s2 = max(float(np.median(r * r)), 1e-4)
+    for _ in range(iters):
+        w = (nu + 1.0) / (nu + r * r / s2)
+        s2 = max(float(np.mean(w * r * r)), 1e-4)
+    return float(np.sqrt(s2))
+
+
+def robust_weight(r: np.ndarray, kind: str, k: float, nu: float = 5.0, scale: float | None = None):
+    """IRLS weight: Huber (threshold k) or Student-t (scale, default k)."""
+    if kind == "t":
+        s = k if scale is None else scale
+        return (nu + 1.0) / (nu + (r / s) ** 2)
+    return huber_weight(r, k)
+
+
+def robust_cost(r: np.ndarray, kind: str, k: float, nu: float = 5.0, scale: float | None = None):
+    """Cost whose IRLS weight is robust_weight (t: (nu+1)/2 * s^2 * log(1 + r^2 / (nu s^2)))."""
+    if kind == "t":
+        s = k if scale is None else scale
+        return 0.5 * (nu + 1.0) * s * s * np.log1p(r * r / (nu * s * s))
+    return huber_cost(r, k)
 
 
 # ----------------------------------------------------------------------------- edge types
@@ -172,16 +452,60 @@ class RefLevel:
     P: np.ndarray          # N x 3 points in the keyframe camera frame
     types: np.ndarray      # N edge types
     weights: np.ndarray    # N weights (Eq. 8) for this level
+    theta: np.ndarray | None = None   # N edge directions in the keyframe image (A1a, A2)
+    gmag: np.ndarray | None = None    # N gradient strengths in the keyframe image (A2)
+    idx: np.ndarray | None = None     # N indices into the edge pixels the level was built from
+    sw: np.ndarray | None = None      # N static weights (B6), None = all 1
+    icp_P: np.ndarray | None = None   # A3: keyframe depth points (keyframe camera frame)
+
+
+def grid_select(uv: np.ndarray, score: np.ndarray, n: int, shape: tuple, cells: tuple) -> np.ndarray:
+    """Indices of n points spread over a cells[0] x cells[1] grid: the best-scoring point of every
+    cell, then the second best of every cell, ... (deterministic)."""
+    if len(uv) <= n:
+        return np.arange(len(uv))
+    h, w = shape
+    cx = np.minimum(uv[:, 0] * cells[0] // w, cells[0] - 1)
+    cy = np.minimum(uv[:, 1] * cells[1] // h, cells[1] - 1)
+    cell = (cy * cells[0] + cx).astype(np.int64)
+    order = np.lexsort((-score, cell))            # by cell, best score first
+    first = np.r_[0, np.flatnonzero(np.diff(cell[order])) + 1]
+    rank = np.empty(len(uv), np.int64)
+    starts = np.repeat(first, np.diff(np.r_[first, len(uv)]))
+    rank[order] = np.arange(len(uv)) - starts     # rank of each point within its cell
+    pick = np.lexsort((-score, rank))[:n]
+    return np.sort(pick)
 
 
 def make_ref_level(uv: np.ndarray, depth: np.ndarray, types: np.ndarray, cam: Camera,
-                   level: int, top_level: int, cfg: TrackConfig) -> RefLevel:
+                   level: int, top_level: int, cfg: TrackConfig, theta: np.ndarray | None = None,
+                   gmag: np.ndarray | None = None) -> RefLevel:
     ok = depth > 0
     uv, z, t = uv[ok].astype(np.float64), depth[ok].astype(np.float64), types[ok]
     P = np.column_stack([(uv[:, 0] - cam.cx) / cam.fx * z, (uv[:, 1] - cam.cy) / cam.fy * z, z])
     w = (type_weights(t, level, top_level, cfg.weight_clip) if cfg.weighted
          else np.ones(len(t)))
-    return RefLevel(P, t, w)
+    return RefLevel(P, t, w, None if theta is None else theta[ok], None if gmag is None else gmag[ok],
+                    np.flatnonzero(ok))
+
+
+def appearance_weights(ref: RefLevel, dt: DTMap, T: np.ndarray, cfg: TrackConfig) -> np.ndarray | None:
+    """A2: per-point agreement of keyframe and current image gradients at pose T (1 = no info)."""
+    if not cfg.appearance or dt.sgx is None or ref.theta is None or ref.gmag is None:
+        return None
+    Pc, u, v, valid, _ = project_and_sample(ref.P, T, dt, with_grad=False)
+    w = np.ones(len(ref.P))
+    if not valid.any():
+        return w
+    gx = bilinear(dt.sgx, u[valid], v[valid])
+    gy = bilinear(dt.sgy, u[valid], v[valid])
+    roll = np.arctan2(T[1, 0], T[0, 0])
+    d = np.arctan2(gy, gx) - (ref.theta[valid] + roll)
+    mag = np.hypot(gx, gy)
+    ratio = np.log(np.maximum(mag, 1e-3) / np.maximum(ref.gmag[valid], 1e-3))
+    w[valid] = np.maximum(np.cos(d) ** 2 * np.exp(-ratio ** 2 / (2 * cfg.appearance_sigma ** 2)),
+                          cfg.appearance_floor)
+    return w
 
 
 # ----------------------------------------------------------------------------- tracker
@@ -195,30 +519,67 @@ class TrackResult:
     lost: bool
 
 
-def level_energy(ref: RefLevel, dt: DTMap, T: np.ndarray, cfg: TrackConfig, level: int) -> float:
+def visible_points(ref: RefLevel, dt: DTMap, T: np.ndarray) -> np.ndarray:
+    """Reference points not hidden behind a removed (moving) object at pose T: all of them
+    unless the DT map has a blocked region."""
+    return ~blocked_points(ref.P, T, dt)
+
+
+def level_energy(ref: RefLevel, dt: DTMap, T: np.ndarray, cfg: TrackConfig, level: int,
+                 keep: np.ndarray | None = None, scale: float | None = None,
+                 aw: np.ndarray | None = None) -> float:
     """Eq. 9 energy. Points leaving the image or beyond the outlier distance pay the
-    outlier cost, so the optimiser cannot lower the energy by pushing points away."""
-    _, _, _, valid, r = project_and_sample(ref.P, T, dt, with_grad=False)
+    outlier cost, so the optimiser cannot lower the energy by pushing points away.
+    keep: points to count (occlusion handling); fixed by the caller during an optimisation
+    so points cannot escape their cost by sliding into the blocked region."""
+    if keep is None:
+        keep = visible_points(ref, dt, T)
+    th = None if ref.theta is None else ref.theta[keep]
+    _, _, _, valid, r = project_and_sample(ref.P[keep], T, dt, with_grad=False, theta=th)
     cap = cfg.outlier_px[level]
     r = np.where(valid, np.minimum(r, cap), cap)
-    return float(np.sum(ref.weights * huber_cost(r, cfg.huber_px)) / max(len(r), 1))
+    cost = robust_cost(r, cfg.robust, cfg.huber_px, cfg.t_nu, scale)
+    w = ref.weights[keep] if aw is None else ref.weights[keep] * aw[keep]
+    if ref.sw is not None:
+        w = w * ref.sw[keep]
+    E = float(np.sum(w * cost) / max(len(r), 1))
+    if cfg.icp_weight > 0:
+        E += icp_energy(ref.icp_P, T, dt, cfg)
+    return E
 
 
 def optimise_level(ref: RefLevel, dt: DTMap, T: np.ndarray, cfg: TrackConfig, level: int) -> np.ndarray:
     """Huber-weighted Levenberg-Marquardt on SE(3) at one pyramid level."""
     lam = 1e-4
-    E = level_energy(ref, dt, T, cfg, level)
+    keep = visible_points(ref, dt, T)   # fixed for this level (see level_energy)
     cap = cfg.outlier_px[level]
+    scale = None
+    if cfg.robust == "t":   # residual scale fitted once per level, so energies stay comparable
+        _, _, _, valid0, r0 = project_and_sample(ref.P, T, dt, with_grad=False, theta=ref.theta)
+        scale = t_scale(r0[valid0 & (r0 < cap) & keep], cfg.t_nu)
+    aw = appearance_weights(ref, dt, T, cfg)   # A2, fixed for this level like keep
+    E = level_energy(ref, dt, T, cfg, level, keep, scale, aw)
     for _ in range(cfg.iterations[level]):
-        Pc, _, _, valid, r, gx, gy = project_and_sample(ref.P, T, dt, with_grad=True)
-        use = valid & (r < cap)
+        Pc, _, _, valid, r, gx, gy = project_and_sample(ref.P, T, dt, with_grad=True, theta=ref.theta)
+        use = valid & (r < cap) & keep
         if use.sum() < 12:
             break
         j3 = dt_point_jacobian(Pc[use], gx[use], gy[use], dt.camera)
         J = pose_jacobian(Pc[use], j3)
-        w = ref.weights[use] * huber_weight(r[use], cfg.huber_px)
+        w = ref.weights[use] * robust_weight(r[use], cfg.robust, cfg.huber_px, cfg.t_nu, scale)
+        if aw is not None:
+            w = w * aw[use]
+        if ref.sw is not None:
+            w = w * ref.sw[use]
         H = J.T @ (J * w[:, None])
         b = J.T @ (w * r[use])
+        if cfg.icp_weight > 0 and ref.icp_P is not None and len(ref.icp_P) and dt.nrm is not None:
+            # same scaling as the energy: edge term is a mean over the kept points
+            ri, oki, Ji = icp_terms(ref.icp_P, T, dt, cfg, True)
+            s = cfg.icp_weight * max(int(keep.sum()), 1) / len(ref.icp_P)
+            wi = huber_weight(ri[oki], cfg.icp_huber) * s
+            H = H + Ji[oki].T @ (Ji[oki] * wi[:, None])
+            b = b + Ji[oki].T @ (wi * ri[oki])
         improved = False
         for _ in range(5):
             try:
@@ -226,7 +587,7 @@ def optimise_level(ref: RefLevel, dt: DTMap, T: np.ndarray, cfg: TrackConfig, le
             except np.linalg.LinAlgError:
                 break
             T_new = se3_exp(delta) @ T
-            E_new = level_energy(ref, dt, T_new, cfg, level)
+            E_new = level_energy(ref, dt, T_new, cfg, level, keep, scale, aw)
             if E_new < E:
                 T, E, lam = T_new, E_new, max(lam / 4, 1e-7)
                 improved = True
@@ -260,11 +621,65 @@ def _align(ref_levels, dts, T, name, cfg) -> TrackResult:
     top = len(ref_levels) - 1
     for lvl in range(top, -1, -1):
         T = optimise_level(ref_levels[lvl], dts[lvl], T, cfg, lvl)
-    T = orthonormalize(T)
-    ref = ref_levels[0]
-    _, _, _, valid, r = project_and_sample(ref.P, T, dts[0], with_grad=False)
-    inl = valid & (r < cfg.inlier_px)
-    ratio = float(inl.mean()) if len(inl) else 0.0
+    return evaluate_pose(ref_levels[0], dts[0], orthonormalize(T), name, cfg)
+
+
+def evaluate_pose(ref: RefLevel, dt0: DTMap, T: np.ndarray, name: str, cfg: TrackConfig) -> TrackResult:
+    """Match ratio, per-type matches and energy of level-0 reference points at pose T."""
+    _, _, _, valid, r = project_and_sample(ref.P, T, dt0, with_grad=False, theta=ref.theta)
+    keep = visible_points(ref, dt0, T)
+    inl = valid & (r < cfg.inlier_px) & keep
+    # match ratio among the points that can be seen (hidden ones cannot match)
+    ratio = float(inl.sum() / keep.sum()) if keep.sum() >= 12 else 0.0
     type_inl = np.bincount(ref.types[inl], minlength=N_TYPES)
-    return TrackResult(T, ratio, type_inl, level_energy(ref, dts[0], T, cfg, 0), name,
+    return TrackResult(T, ratio, type_inl, level_energy(ref, dt0, T, cfg, 0, keep), name,
                        ratio < cfg.min_inlier_ratio)
+
+
+def depth_consistency(kf_lvl: FrameLevel, kf_excl: np.ndarray | None, cur_lvl: FrameLevel,
+                      cur_excl: np.ndarray | None, poses: list[np.ndarray], cfg: TrackConfig):
+    """Selection judge: for each candidate T_cr (keyframe -> current), warp the current frame's
+    depth pixels (outside cur_excl) into the keyframe and compare with its depth (outside
+    kf_excl). Returns (one truncated mean cost per pose over the pixels all poses can use,
+    pixel count), or (None, count) when too few pixels are shared."""
+    s = cfg.select_stride
+    h, w = cur_lvl.depth.shape
+    v, u = np.mgrid[0:h:s, 0:w:s]
+    v, u = v.ravel(), u.ravel()
+    ok = cur_lvl.valid[v, u] & (cur_lvl.depth[v, u] > 0)
+    if cur_excl is not None:
+        ok &= ~cur_excl[v, u]
+    u, v = u[ok], v[ok]
+    z = cur_lvl.depth[v, u].astype(np.float64)
+    c = cur_lvl.camera
+    Pc = np.column_stack([(u - c.cx) / c.fx * z, (v - c.cy) / c.fy * z, z])
+    kc = kf_lvl.camera
+    kh, kw = kf_lvl.depth.shape
+    costs, common = [], np.ones(len(z), bool)
+    for T in poses:
+        R, t = T[:3, :3], T[:3, 3]
+        Pk = (Pc - t) @ R          # inv(T_cr) applied to current points
+        zk = Pk[:, 2]
+        front = zk > 0.1
+        uk = np.full(len(z), -1, np.int64)
+        vk = np.full(len(z), -1, np.int64)
+        uk[front] = np.rint(kc.fx * Pk[front, 0] / zk[front] + kc.cx).astype(np.int64)
+        vk[front] = np.rint(kc.fy * Pk[front, 1] / zk[front] + kc.cy).astype(np.int64)
+        good = front & (uk >= 0) & (uk < kw) & (vk >= 0) & (vk < kh)
+        ug, vg = uk[good], vk[good]
+        g = kf_lvl.valid[vg, ug] & (kf_lvl.depth[vg, ug] > 0)
+        if kf_excl is not None:
+            g &= ~kf_excl[vg, ug]
+        idx = np.flatnonzero(good)[g]
+        zr = kf_lvl.depth[vk[idx], uk[idx]].astype(np.float64)
+        sig = np.maximum(cfg.select_floor_m, cfg.select_sigma_k * kinect_depth_sigma(zr))
+        cost = np.full(len(z), np.nan)
+        cost[idx] = np.minimum(((zk[idx] - zr) / sig) ** 2, cfg.select_trunc ** 2)
+        valid = np.zeros(len(z), bool)
+        valid[idx] = True
+        common &= valid
+        costs.append(cost)
+    n = int(common.sum())
+    if n < cfg.select_min_px:
+        return None, n
+    return [float(cst[common].mean()) for cst in costs], n
