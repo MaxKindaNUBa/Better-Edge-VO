@@ -27,7 +27,9 @@ import numpy as np
 
 from ..common.edges import EDGE_DEPTH, EDGE_DEPTH_JUMP, EdgeMap
 from ..common.preprocess import FrameLevel, PreparedFrame, depth_jump_threshold, kinect_depth_sigma
-from .tracking import (N_TYPES, DTMap, RefLevel, TrackConfig, dt_point_jacobian, edge_types,
+from . import tracking as _tracking
+from .tracking import (N_TYPES, DTMap, RefLevel, TrackConfig, dt_point_jacobian, edge_types, project,
+                       sample_dist, sample_grad,
                        blocked_points, edge_orientation, grid_select, edge_strength, make_ref_level, project_and_sample,
                        robust_cost, robust_weight, t_scale)
 from .se3 import inv, orthonormalize, rot_angle_deg, se3_exp, se3_log
@@ -54,6 +56,15 @@ class MappingConfig:
     max_kf_shift_m: float = 0.10
     max_kf_shift_deg: float = 10.0
     enabled: bool = True              # False = tracking only (no window optimisation)
+    # Run each keyframe's mapping (depth propagation + window optimisation + marginalisation) in
+    # a background thread, as the paper's two-thread design does. Tracking keeps using the
+    # keyframe as it was when the job started, and picks up the optimised keyframe when the job
+    # is joined: background_lag frames after the keyframe, or earlier when the next keyframe is
+    # created. The join point depends only on frame counts, so runs stay repeatable; results
+    # differ from the one-after-the-other mode (False) because a few frames track the
+    # not-yet-optimised keyframe. Ignored with B6 static weights (tracking updates them).
+    background: bool = False
+    background_lag: int = 3
 
 
 def edge_depths(em: EdgeMap, lvl: FrameLevel, cfg: MappingConfig) -> np.ndarray:
@@ -296,8 +307,16 @@ class LocalMapper:
             self.stats["propagated"] += propagate_depth(kf, self.window)
         self.window.append(kf)
         if self.cfg.enabled and len(self.window) >= 2:
-            self.optimise()
-            kf.rebuild_reference()
+            marg = self.cfg.marginalise and len(self.window) == self.cfg.window_size + 1
+            if self._cpp_supported():
+                self._cpp_window_step(marg)   # optimise (+ marginalise) in C++
+                kf.rebuild_reference()
+                if marg:
+                    old = self.window.pop(0)
+                    old.release()
+            else:
+                self.optimise()
+                kf.rebuild_reference()
         while len(self.window) > self.cfg.window_size:
             old = self.window[0]
             if self.cfg.enabled and self.cfg.marginalise:
@@ -305,26 +324,65 @@ class LocalMapper:
             self.window.pop(0)
             old.release()
 
+    # ------------------------------------------------------------------ C++ core
+    def _cpp_supported(self) -> bool:
+        return _tracking.use_cpp() and self.cfg.robust == "huber"
+
+    def _cpp_window_step(self, marginalise: bool):
+        """optimise() (+ marginalise_oldest() if asked) in the C++ core: same statistics, same
+        accept / undo rule, same prior; the hidden-point sets of the optimisation are reused by
+        the marginalisation, as in the Python code."""
+        kfs = self.window
+        items = [(k.id, k.T_wk, k.rays[k.ba_idx], k.theta[k.ba_idx], k.static[k.ba_idx], k.idepth[k.ba_idx],
+                  k.prior_idepth[k.ba_idx], k.prior_sigma[k.ba_idx], _tracking._cpp_dt(k.dt0)) for k in kfs]
+        prior = None if self.prior is None else (
+            list(self.prior["ids"]), self.prior["H"], self.prior["b"], [self.prior["T0"][i] for i in self.prior["ids"]])
+        c = self.cfg
+        out = _tracking._core.window_step(items, prior, {
+            "huber_px": c.huber_px, "outlier_px": c.outlier_px, "iterations": c.iterations,
+            "max_kf_shift_m": c.max_kf_shift_m, "max_kf_shift_deg": c.max_kf_shift_deg}, marginalise)
+        self.stats["ba_runs"] += 1
+        if out["rejected"]:
+            self.last_rejected = True   # keep the tracked poses and the old depths
+            self.stats["ba_rejected"] += 1
+            self.stats["ba_rejected_shift_m"].append(float(out["shift_m"]))
+        else:
+            for k, T, d in zip(kfs, out["poses"], out["depths"]):
+                k.T_wk = T
+                k.idepth[k.ba_idx] = d
+            self.stats["ba_energy_drop"].append((out["E0"] - out["E"]) / max(out["E0"], 1e-9))
+        if marginalise:
+            p = out["prior"]
+            self.prior = None if p is None else {"ids": list(p[0]), "H": p[1], "b": p[2],
+                                                 "T0": {i: T for i, T in zip(p[0], p[3])}}
+
     # ------------------------------------------------------------------ residuals
-    def _pair_terms(self, m: Keyframe, n: Keyframe, Tm, Tn, d, with_jac):
-        """Residuals of m's window points observed in keyframe n's DT map (Eq. 10)."""
+    def _pair_state(self, m: Keyframe, n: Keyframe, Tm, Tn, d):
+        """m's window points projected into keyframe n's DT map, with their DT values: what
+        both the energy and (if these poses are kept) the normal equations need."""
         idx = m.ba_idx
         x = m.rays[idx]
         Pm = x / d[:, None]
         T_nm = inv(Tn) @ Tm
-        out = project_and_sample(Pm, T_nm, n.dt0, with_grad=with_jac, theta=m.theta[idx])
-        Pn, valid, r = out[0], out[3], out[4]
-        cap = self.cfg.outlier_px
+        pr = project(Pm, T_nm, n.dt0, m.theta[idx])
+        r = sample_dist(n.dt0, pr)
         # Occlusion handling: m's points hidden behind an object removed from n's edges are
         # left out (residual 0). The set is fixed per optimisation (first evaluation), so
         # points cannot escape their cost by sliding into the blocked region.
         key = (m.id, n.id)
         if key not in self._hidden:
             self._hidden[key] = blocked_points(Pm, T_nm, n.dt0)
-        hidden = self._hidden[key]
+        return x, Pm, T_nm, pr, r, self._hidden[key]
+
+    def _pair_terms(self, m: Keyframe, n: Keyframe, Tm, Tn, d, with_jac, state=None):
+        """Residuals of m's window points observed in keyframe n's DT map (Eq. 10).
+        state: _pair_state(m, n, Tm, Tn, d) if already computed."""
+        x, Pm, T_nm, pr, r, hidden = state if state is not None else self._pair_state(m, n, Tm, Tn, d)
+        Pn, valid = pr.Pc, pr.valid
+        cap = self.cfg.outlier_px
         if not with_jac:
             return np.where(hidden, 0.0, np.where(valid, np.minimum(r, cap), cap))
-        gx, gy = out[5], out[6]
+        gx, gy = sample_grad(n.dt0, pr)
         use = valid & (r < cap) & ~hidden
         j3 = dt_point_jacobian(Pn[use], gx[use], gy[use], n.cam)     # d r / d Pn
         R_wn, R_nm = Tn[:3, :3], T_nm[:3, :3]
@@ -340,12 +398,16 @@ class LocalMapper:
     def _rcost(self, r):
         return robust_cost(r, self.cfg.robust, self.cfg.huber_px, self.cfg.t_nu, self._scale)
 
-    def _energy(self, kfs, poses, depths) -> float:
+    def _energy(self, kfs, poses, depths, states: dict | None = None) -> float:
+        """states: filled with each pair's _pair_state (reused by _build_system at these poses)."""
         E = 0.0
         for a, m in enumerate(kfs):
             for n in kfs:
                 if n is not m:
-                    E += (self._rcost(self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False))
+                    st = self._pair_state(m, n, poses[m.id], poses[n.id], depths[a])
+                    if states is not None:
+                        states[(m.id, n.id)] = st
+                    E += (self._rcost(self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False, st))
                           * m.static[m.ba_idx]).sum()   # B6 static weights (all 1 without B6)
             s = m.prior_sigma[m.ba_idx]
             fin = np.isfinite(s)
@@ -355,8 +417,9 @@ class LocalMapper:
             E += float(self.prior["b"] @ dlt + 0.5 * dlt @ self.prior["H"] @ dlt)
         return E
 
-    def _build_system(self, kfs, free_ids, poses, depths, host_only=None):
-        """Normal equations: pose block H_pp, coupling H_pd (6F x Npts), diagonal H_dd."""
+    def _build_system(self, kfs, free_ids, poses, depths, host_only=None, states: dict | None = None):
+        """Normal equations: pose block H_pp, coupling H_pd (6F x Npts), diagonal H_dd.
+        states: _pair_state per (host, target) at exactly these poses / depths, if known."""
         F = len(free_ids)
         col = {kid: i for i, kid in enumerate(free_ids)}
         offs = np.cumsum([0] + [len(d) for d in depths])
@@ -374,25 +437,28 @@ class LocalMapper:
             for n in kfs:
                 if n is m:
                     continue
-                use, r, Jh, Jd = self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], True)
+                st = None if states is None else states.get((m.id, n.id))
+                use, r, Jh, Jd = self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], True, st)
                 if not use.any():
                     continue
                 w = robust_weight(r, c.robust, c.huber_px, c.t_nu, self._scale) * m.static[m.ba_idx][use]
                 gidx = pts[use]
                 H_dd[gidx] += w * Jd * Jd
                 b_d[gidx] += w * Jd * r
-                # Pose of the target n has Jacobian -Jh (relative transform)
-                for kid, sgn in ((m.id, 1.0), (n.id, -1.0)):
-                    if kid not in col:
-                        continue
-                    i = 6 * col[kid]
-                    Ji = sgn * Jh
-                    b_p[i:i + 6] += Ji.T @ (w * r)
-                    H_pd[i:i + 6, gidx] += (Ji * (w * Jd)[:, None]).T
-                    for kid2, sgn2 in ((m.id, 1.0), (n.id, -1.0)):
-                        if kid2 in col:
-                            j = 6 * col[kid2]
-                            H_pp[i:i + 6, j:j + 6] += Ji.T @ (sgn2 * Jh * w[:, None])
+                # Pose of the target n has Jacobian -Jh (relative transform). The four pose
+                # blocks are +-(Jh^T W Jh): computed once, the sign applied after (exact in
+                # floating point, so the same as forming each product from +-Jh).
+                hp = [(6 * col[kid], sgn) for kid, sgn in ((m.id, 1.0), (n.id, -1.0)) if kid in col]
+                if not hp:
+                    continue
+                bp = Jh.T @ (w * r)
+                pd = (Jh * (w * Jd)[:, None]).T
+                pp = Jh.T @ (Jh * w[:, None])
+                for i, sgn in hp:
+                    b_p[i:i + 6] += bp if sgn > 0 else -bp
+                    H_pd[i:i + 6, gidx] += pd if sgn > 0 else -pd
+                    for j, sgn2 in hp:
+                        H_pp[i:i + 6, j:j + 6] += pp if sgn * sgn2 > 0 else -pp
             # Sensor / propagated depth prior
             s = m.prior_sigma[m.ba_idx]
             fin = np.isfinite(s)
@@ -422,10 +488,11 @@ class LocalMapper:
             r = np.concatenate([self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False)
                                 for a, m in enumerate(kfs) for n in kfs if n is not m] or [np.zeros(0)])
             self._scale = t_scale(r[r < self.cfg.outlier_px], self.cfg.t_nu)
-        E = self._energy(kfs, poses, depths)
+        states = {}
+        E = self._energy(kfs, poses, depths, states)
         E0, lam = E, 1e-3
         for _ in range(self.cfg.iterations):
-            H_pp, b_p, H_pd, H_dd, b_d, offs = self._build_system(kfs, free_ids, poses, depths)
+            H_pp, b_p, H_pd, H_dd, b_d, offs = self._build_system(kfs, free_ids, poses, depths, states=states)
             self._add_prior(H_pp, b_p, free_ids, poses)
             for _ in range(4):
                 Hdd = H_dd * (1 + lam) + 1e-9
@@ -444,9 +511,10 @@ class LocalMapper:
                     new_poses[kid] = se3_exp(dp[6 * i:6 * i + 6]) @ poses[kid]
                 new_depths = [np.maximum(depths[a] + dd[offs[a]:offs[a + 1]], 1e-3)
                               for a in range(len(kfs))]
-                E_new = self._energy(kfs, new_poses, new_depths)
+                new_states = {}
+                E_new = self._energy(kfs, new_poses, new_depths, new_states)
                 if E_new < E:
-                    poses, depths, E = new_poses, new_depths, E_new
+                    poses, depths, E, states = new_poses, new_depths, E_new, new_states
                     lam = max(lam / 3, 1e-6)
                     break
                 lam *= 8

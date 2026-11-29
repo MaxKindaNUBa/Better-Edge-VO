@@ -47,9 +47,11 @@ class EdgeSplit:
 
 def split_edges(edges: EdgeMap, dets: list[Detection], masks: list[ObjectMask],
                 scene_area: float = 0.5) -> EdgeSplit:
+    import cv2
     h, w = edges.mask.shape
     n = len(dets)
-    areas = np.array([m.mask.sum() for m in masks], float)
+    boxes = [cv2.boundingRect(m.mask.view(np.uint8)) for m in masks]   # x, y, w, h of each mask
+    areas = np.array([cv2.countNonZero(m.mask.view(np.uint8)) for m in masks], float)
     priors = np.array([d.prior for d in dets], float)
     suspect = np.array([is_suspect(p) for p in priors], bool)
     scene = (~suspect) & (areas > scene_area * h * w)
@@ -58,8 +60,10 @@ def split_edges(edges: EdgeMap, dets: list[Detection], masks: list[ObjectMask],
     # paint the least important first so the winner is painted last:
     # ascending prior, then descending area
     for i in sorted(range(n), key=lambda i: (priors[i], -areas[i])):
-        if not scene[i]:
-            obj[masks[i].mask] = i
+        if not scene[i]:   # painted within the mask's bounding box only (same pixels)
+            x, y, bw, bh = boxes[i]
+            sl = (slice(y, y + bh), slice(x, x + bw))
+            obj[sl][masks[i].mask[sl]] = i
 
     u, v = edges.uv[:, 0], edges.uv[:, 1]
     eo = obj[v, u]

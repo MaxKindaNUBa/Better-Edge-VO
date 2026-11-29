@@ -50,6 +50,7 @@ from src.detection.cache import CachedDetector  # noqa: E402
 from src.detection.masking import MovingObjectMask  # noqa: E402
 from src.detection.motion_check import MotionCheck, MotionConfig  # noqa: E402
 from src.dtvo.evaluation import evaluate, load_groundtruth, write_tum  # noqa: E402
+from src.dtvo.pipeline import prefetched  # noqa: E402
 from src.dtvo.system import DTVO, DTVOConfig  # noqa: E402
 
 BENCH_DIR = ROOT / "results" / "bench"
@@ -78,6 +79,7 @@ class Spec:
     occlusion: bool = True      # keyframe points hidden behind masked objects left out
     motion: bool = True         # depth motion check (step 8)
     blobs: bool = True          # ...and masking of undetected moving regions
+    det: str = "coco"           # detection cache (detector mode) the masks come from
     set: dict = field(default_factory=dict)
     note: str = ""
 
@@ -156,6 +158,14 @@ EXTRA = [
     ("E15_icp0.3_grid4000", "T1_A1a_8bins",
      {"track.icp_weight": 0.3, "track.ref_select": "grid", "track.ref_points": 4000},
      "8 bins + best of #1 (ICP 0.3) + best of #5 (grid 4000)"),
+    ("E15_cpp", "T1_A1a_8bins", {"track.icp_weight": 0.3, "track.ref_select": "grid", "track.ref_points": 4000},
+     "E15 settings, run through the C++ core (results differ from the Python E15 only by rounding)"),
+    ("E15_cpp_fast", "T1_A1a_8bins", {"track.icp_weight": 0.3, "track.ref_select": "grid", "track.ref_points": 4000,
+                                       "spec.det": "coco_fast"},
+     "E15 (C++ core) with the CPU detector coco_fast: YOLO11n-seg, 320 px, OpenVINO"),
+    ("E15_cpp_fast_int8", "T1_A1a_8bins", {"track.icp_weight": 0.3, "track.ref_select": "grid", "track.ref_points": 4000,
+                                            "spec.det": "coco_fast_int8"},
+     "E15 (C++ core) with the INT8 CPU detector coco_fast_int8"),
     ("S3_B6b_soft", "T1_A1a_8bins", {"track.static_weights": True, "track.soft_below": 0.9},
      "8 bins + soft masks: objects with P(moving) < 0.9 kept at low static weight (B6b)"),
 ]
@@ -165,7 +175,11 @@ def _register_extra():
     for name, base, delta, note in EXTRA:
         if base in CONFIGS:
             sp = copy.deepcopy(CONFIGS[base])
-            sp.set.update(delta)
+            for k, v in delta.items():   # "spec.<field>" sets a Spec field, the rest are config overrides
+                if k.startswith("spec."):
+                    setattr(sp, k[5:], v)
+                else:
+                    sp.set[k] = v
             sp.note = note
             CONFIGS[name] = sp
 
@@ -272,7 +286,7 @@ def run_task(task: tuple[str, str]) -> dict:
         cfg, mcfg, mkw = build_configs(spec)
         masker = None
         if spec.mask:
-            det = CachedDetector(cache_path(seq_dir))
+            det = CachedDetector(cache_path(seq_dir, spec.det))
             if det.n_frames != len(seq):
                 raise RuntimeError(f"cache has {det.n_frames} frames, sequence {len(seq)}")
             masker = MovingObjectMask(det, 0.3, cfg.edges, motion=MotionCheck(mcfg) if spec.motion else None,
@@ -280,8 +294,9 @@ def run_task(task: tuple[str, str]) -> dict:
         vo = DTVO(seq.camera, cfg)
         rows = []
         t0 = time.perf_counter()
-        for i in range(len(seq)):
-            vo.process(seq[i], masker)
+        # frames are loaded and prepared one or two ahead in a background thread (same results)
+        for i, inp in enumerate(prefetched(vo, (seq[k] for k in range(len(seq))), masker)):
+            vo.process(inp, masker)
             r = vo.records[-1]
             m = masker.motion_res if masker is not None else None
             rows.append([i, f"{r.timestamp:.6f}", r.n_edges, r.n_masked, int(r.is_keyframe), int(r.lost),

@@ -68,6 +68,14 @@ def _undistort_maps(camera: Camera):
 
 
 def _downsample_depth(depth: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """2x2 block average over valid pixels only (C++ core if built: bit-identical, GIL-free)."""
+    from ..dtvo import tracking   # lazy: avoids an import cycle
+    if tracking.use_cpp():
+        return tracking._core.downsample_depth(np.ascontiguousarray(depth, np.float32), valid.view(np.uint8))
+    return _downsample_depth_py(depth, valid)
+
+
+def _downsample_depth_py(depth: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """2x2 block average over valid pixels only.
 
     Blocks that straddle a depth discontinuity are marked invalid instead of

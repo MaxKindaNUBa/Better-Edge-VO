@@ -20,6 +20,7 @@ deterministic and gives the result the threaded version converges to.
 from __future__ import annotations
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
@@ -29,8 +30,8 @@ from ..common.dataset import Camera, RawFrame
 from ..common.edges import EDGE_DEPTH, EdgeConfig, EdgeMap, detect_edges_pyramid, remove_edges_pyramid
 from ..common.preprocess import PrepConfig, PreparedFrame, prepare_frame
 from .local_mapping import Keyframe, LocalMapper, MappingConfig
-from .tracking import (N_TYPES, TrackConfig, TrackResult, block_dt_pyramid, build_dt_pyramid, depth_consistency,
-                       evaluate_pose, track)
+from .tracking import (N_TYPES, TrackConfig, TrackResult, block_dt_pyramid, build_dt_pyramid, cache_edge_orientation,
+                       depth_consistency, evaluate_pose, image_gradient, track, vertex_normal_maps)
 from .se3 import inv, orthonormalize, rot_angle_deg, scale_motion
 
 
@@ -94,6 +95,42 @@ def best_masked_config(cfg: DTVOConfig | None = None) -> DTVOConfig:
 
 
 @dataclass
+class FrameInput:
+    """The frame-only part of processing a frame (DTVO.prepare_input): needs no tracking state,
+    so it can be computed ahead of time in another thread (pipeline.prefetched)."""
+    frame: PreparedFrame
+    edges: list[EdgeMap]          # all detected edges, every pyramid level
+    pre: dict | None              # the edge filter's frame-only stage (MovingObjectMask.detect)
+    t_prepare: float              # seconds spent on each part, for DTVO.times
+    t_edges: float
+    t_detect: float
+    raw: RawFrame | None = None   # the frame it was prepared from
+
+
+def prepare_frame_input(raw: RawFrame, camera: Camera, cfg: "DTVOConfig") -> FrameInput:
+    """DTVO.prepare_frame_input: undistort + pyramid, edges on every level, and the per-frame
+    maps the tracker will read (cached per frame, see common/memo.py)."""
+    t0 = time.perf_counter()
+    frame = prepare_frame(raw, camera, cfg.prep)
+    t1 = time.perf_counter()
+    edges = detect_edges_pyramid(frame, cfg.edges)
+    need_vn, need_g = frame_maps_needed(cfg.track)
+    for lvl, em in zip(frame.levels, edges):
+        if need_vn:
+            vertex_normal_maps(lvl)
+        if need_g:
+            image_gradient(lvl.gray)
+            cache_edge_orientation(lvl.gray, em)
+    t2 = time.perf_counter()
+    return FrameInput(frame, edges, None, t1 - t0, t2 - t1, 0.0, raw)
+
+
+def frame_maps_needed(t: TrackConfig) -> tuple[bool, bool]:
+    """(vertex / normal maps, image gradients): which per-frame maps tracking with t reads."""
+    return t.icp_weight > 0, t.oriented_bins > 0 or t.appearance
+
+
+@dataclass
 class FrameRecord:
     timestamp: float
     kf_id: int
@@ -154,18 +191,62 @@ class DTVO:
         self.retracked = False      # last frame was tracked twice (edge filter's motion check changed the mask)
         self._soft_p = None         # B6b: P(moving) of softly kept objects in the current frame
         self._frame = None          # last prepared frame
+        # What tracking reads of the current keyframe (pose, reference levels, per-type counts):
+        # a snapshot, so a background mapping job can rewrite the keyframe meanwhile
+        self._ref_T_wk = None
+        self._ref_levels = None
+        self._ref_counts = None
+        self._map_pool: ThreadPoolExecutor | None = None
+        self._map_job: Future | None = None
+        self._map_record: int | None = None   # index of the record of the keyframe being mapped
+
+    # ------------------------------------------------------------------------- keyframe snapshot
+    def _snapshot_kf(self):
+        self._ref_T_wk = self.kf.T_wk.copy()
+        self._ref_levels = list(self.kf.ref_levels)
+        self._ref_counts = self.kf.type_counts.copy()
+
+    def _background_mapping(self) -> bool:
+        return self.cfg.mapping.background and not self.cfg.track.static_weights
+
+    def _map_job_run(self, kf: Keyframe) -> float:
+        t0 = time.perf_counter()
+        self.mapper.add_keyframe(kf)
+        return time.perf_counter() - t0
+
+    def _join_mapping(self):
+        """Wait for the background mapping job (if any); tracking then uses the optimised keyframe."""
+        if self._map_job is None:
+            return
+        self.times["mapping"] += self._map_job.result()
+        self._map_job = None
+        self._snapshot_kf()
+        if self._map_record is not None and self._map_record < len(self.records):
+            self.records[self._map_record].ba_rejected = self.mapper.last_rejected
+        self._map_record = None
+
+    def finish(self):
+        """Complete pending background work (called by trajectory())."""
+        self._join_mapping()
 
     # -------------------------------------------------------------------------
     def _new_keyframe(self, T_wc, frame, edge_maps, dts, full_edge_maps=None) -> Keyframe:
+        self._join_mapping()   # the previous keyframe's job first (it uses self.rng, the window)
         kf = Keyframe(len(self.keyframes), self.frame_index, T_wc, frame, edge_maps, dts,
                       self.cfg.mapping, self.cfg.track, self.rng,
                       soft_p=self._soft_p if self.cfg.track.static_weights else None,
                       full_edge_maps=full_edge_maps)
         self.keyframes[kf.id] = kf
-        t0 = time.perf_counter()
-        self.mapper.add_keyframe(kf)
-        self.times["mapping"] += time.perf_counter() - t0
         self.kf = kf
+        if self._background_mapping():
+            self._snapshot_kf()          # tracking reads this until the job is joined
+            if self._map_pool is None:
+                self._map_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mapping")
+            self._map_job = self._map_pool.submit(self._map_job_run, kf)
+            self._map_record = len(self.records)   # this keyframe's frame record comes next
+        else:
+            self.times["mapping"] += self._map_job_run(kf)
+            self._snapshot_kf()
         return kf
 
     def _need_keyframe(self, res, frames_since: int) -> bool:
@@ -175,7 +256,7 @@ class DTVO:
         T = res.T_cr
         if np.linalg.norm(T[:3, 3]) > c.max_translation or rot_angle_deg(T[:3, :3]) > c.max_rotation_deg:
             return True
-        ref = self.kf.type_counts[:N_TYPES - 1]
+        ref = self._ref_counts[:N_TYPES - 1]
         big = ref >= c.type_min_count
         return bool(np.any(res.type_inliers[:N_TYPES - 1][big] < c.type_keep_ratio * ref[big]))
 
@@ -265,12 +346,31 @@ class DTVO:
             return res_m, ("masked", cm, cp)
         # plain pose; its match ratio / lost flag, but the per-type matches of the (masked)
         # keyframe points at that pose, which the keyframe test compares with their counts
-        ev = evaluate_pose(self.kf.ref0, dts[0], res_p.T_cr, res_p.hypothesis, t)
+        ev = evaluate_pose(self._ref_levels[0], dts[0], res_p.T_cr, res_p.hypothesis, t)
         self._sel_force_kf = t.select_kf and weak and not res_p.lost
         return TrackResult(res_p.T_cr, res_p.inlier_ratio, ev.type_inliers, res_p.energy,
                            "plain:" + res_p.hypothesis, res_p.lost), ("plain", cm, cp)
 
-    def process(self, raw: RawFrame, edge_filter: EdgeFilter | None = None) -> np.ndarray:
+    def prepare_input(self, raw: RawFrame, edge_filter: EdgeFilter | None = None) -> FrameInput:
+        """Frame-only work: undistort + pyramid, edges on every level, the edge filter's
+        detection stage (if it has one), and the per-frame maps the tracker will read (depth
+        normals for A3, image gradients for A1a / A2; cached per frame, see common/memo.py)."""
+        return self.detect_input(self.prepare_frame_input(raw), edge_filter)
+
+    def prepare_frame_input(self, raw: RawFrame) -> FrameInput:
+        """prepare_input without the edge filter's detection stage (pre = None)."""
+        return prepare_frame_input(raw, self.camera, self.cfg)
+
+    def detect_input(self, inp: FrameInput, edge_filter: EdgeFilter | None = None) -> FrameInput:
+        """Add the edge filter's detection stage (MovingObjectMask.detect) to a prepared input."""
+        detect = getattr(edge_filter, "detect", None)
+        if detect is not None:
+            t0 = time.perf_counter()
+            inp.pre = detect(inp.frame, inp.edges[0])
+            inp.t_detect = time.perf_counter() - t0
+        return inp
+
+    def process(self, raw: RawFrame | FrameInput, edge_filter: EdgeFilter | None = None) -> np.ndarray:
         """Track one frame; returns its current world pose estimate T_wc (see _process).
         An edge filter with a commit() method is told the frame's final pose."""
         T_wc = self._process(raw, edge_filter)
@@ -279,17 +379,17 @@ class DTVO:
             commit(self._frame, T_wc, not self.records[-1].lost)
         return T_wc
 
-    def _process(self, raw: RawFrame, edge_filter: EdgeFilter | None = None) -> np.ndarray:
+    def _process(self, raw: RawFrame | FrameInput, edge_filter: EdgeFilter | None = None) -> np.ndarray:
         """Track one frame; returns its current world pose estimate T_wc.
 
         edge_filter: edges under the masks it returns are removed on every pyramid level
         before the DT map is built, so they are neither tracked against nor become
         keyframe reference points (subject to the edge budget, see _filter_edges)."""
-        t0 = time.perf_counter()
-        frame = prepare_frame(raw, self.camera, self.cfg.prep)
+        inp = raw if isinstance(raw, FrameInput) else self.prepare_input(raw, edge_filter)
+        frame = inp.frame
         self._frame = frame
         t1 = time.perf_counter()
-        edge_maps = detect_edges_pyramid(frame, self.cfg.edges)
+        edge_maps = inp.edges
         all_edges = edge_maps
         dropped, drop_region, kept, n_unmasked, t_filter = None, None, [], 0, 0.0
 
@@ -304,9 +404,10 @@ class DTVO:
 
         if edge_filter is not None:
             tf = time.perf_counter()
-            layers = edge_filter(frame, all_edges[0])
+            layers = (edge_filter(frame, all_edges[0]) if inp.pre is None
+                      else edge_filter(frame, all_edges[0], pre=inp.pre))
             t_filter = time.perf_counter() - tf
-            self.times["edge filter"] = self.times.get("edge filter", 0.0) + t_filter
+            self.times["edge filter"] = self.times.get("edge filter", 0.0) + t_filter + inp.t_detect
             edge_maps, dropped, drop_region, kept, n_unmasked, support, dts = masked_inputs(layers)
         else:
             support = self._support(edge_maps)
@@ -315,8 +416,8 @@ class DTVO:
         n_masked = 0 if dropped is None else int(dropped.sum())
         can_anchor = self._can_anchor(support)
         t2 = time.perf_counter()
-        self.times["prepare"] += t1 - t0
-        self.times["edges+DT"] += t2 - t1 - t_filter
+        self.times["prepare"] += inp.t_prepare
+        self.times["edges+DT"] += inp.t_edges + (t2 - t1 - t_filter)
         n_edges = len(edge_maps[0].uv)
 
         def record(kf_id, T_kc, ratio, hyp, lost, is_kf, refused=False, weak=False, ba_rejected=False,
@@ -341,11 +442,13 @@ class DTVO:
 
         # Sec. 4.2: constant / no / half / double motion hypotheses
         prev, motion = self.T_prev, self.velocity
-        T_kw = self.kf.T_wk
+        if self._map_job is not None and self.frame_index - self.kf.frame_index >= self.cfg.mapping.background_lag:
+            self._join_mapping()
+        T_kw = self._ref_T_wk
         hyps = {name: inv(prev @ scale_motion(motion, s)) @ T_kw
                 for name, s in (("constant", 1.0), ("none", 0.0), ("half", 0.5), ("double", 2.0))}
         t3 = time.perf_counter()
-        res = track(self.kf.ref_levels, dts, hyps, self.cfg.track)
+        res = track(self._ref_levels, dts, hyps, self.cfg.track)
         self.times["tracking"] += time.perf_counter() - t3
         T_wc = orthonormalize(T_kw @ inv(res.T_cr))
         self.retracked = False
@@ -371,14 +474,14 @@ class DTVO:
                 can_anchor = self._can_anchor(support)
                 n_edges = len(edge_maps[0].uv)
                 t3 = time.perf_counter()
-                res = track(self.kf.ref_levels, dts, hyps, self.cfg.track)
+                res = track(self._ref_levels, dts, hyps, self.cfg.track)
                 self.times["tracking"] += time.perf_counter() - t3
                 T_wc = orthonormalize(T_kw @ inv(res.T_cr))
                 self.motion_rounds = getattr(self, "motion_rounds", 0) + 1
         if full is not None and self.kf.full_ref is not None:
             res, sel_info = self._select(res, frame, all_edges, dts, hyps)
             T_wc = orthonormalize(T_kw @ inv(res.T_cr))
-        self.debug = FrameDebug(frame.rgb, edge_maps[0].mask, self.kf.ref0.P, res.T_cr,
+        self.debug = FrameDebug(frame.rgb, edge_maps[0].mask, self._ref_levels[0].P, res.T_cr,
                                 frame.levels[0].camera, res.inlier_ratio, False, False, dropped, kept)
 
         # Lost-frame guard (the paper stops the system instead): a frame that matches too few
@@ -420,7 +523,9 @@ class DTVO:
             kf = self._new_keyframe(coasted if lost else T_wc, frame, edge_maps, dts, full)
             kf.weak = lost
             self.debug.is_keyframe = True
-            T_wc = kf.T_wk  # refined by the window optimisation (unless the step was rejected)
+            # refined by the window optimisation (unless the step was rejected); in background
+            # mode the pose the keyframe was created with (the optimised one comes at the join)
+            T_wc = self._ref_T_wk
             record(kf.id, np.eye(4), res.inlier_ratio, res.hypothesis, lost, True, weak=lost,
                    ba_rejected=self.mapper.last_rejected, too_fast=too_fast)
         else:
@@ -437,6 +542,7 @@ class DTVO:
 
     def trajectory(self) -> tuple[np.ndarray, list[np.ndarray]]:
         """Final poses: every frame expressed through its (window-optimised) keyframe."""
+        self.finish()
         stamps = np.array([r.timestamp for r in self.records])
         poses = [self.keyframes[r.kf_id].T_wk @ r.T_kc for r in self.records]
         return stamps, poses

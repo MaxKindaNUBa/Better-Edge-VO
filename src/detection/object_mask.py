@@ -67,6 +67,27 @@ def _grow(mask: np.ndarray, r: int) -> np.ndarray:
     return cv2.dilate(mask.astype(np.uint8), _disk(r)) > 0 if r > 0 else mask
 
 
+def _bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+    """(y0, y1, x0, x1) of the set pixels, None if there are none."""
+    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    return None if w == 0 or h == 0 else (y, y + h, x, x + w)
+
+
+def _morph_local(mask: np.ndarray, r: int, box, erode: bool) -> np.ndarray:
+    """Full-size dilation (or erosion) of mask by a radius-r disk, computed only on the set
+    pixels' bounding box grown by r + 1: identical to the full-image operation, since neither
+    reaches further than r, and the box margin keeps the crop's own border out of reach."""
+    h, w = mask.shape
+    out = np.zeros((h, w), bool)
+    if box is None:
+        return out
+    y0, y1, x0, x1 = max(0, box[0] - r - 1), min(h, box[1] + r + 1), max(0, box[2] - r - 1), min(w, box[3] + r + 1)
+    crop = mask[y0:y1, x0:x1].astype(np.uint8)
+    op = cv2.erode if erode else cv2.dilate
+    out[y0:y1, x0:x1] = (op(crop, _disk(r)) if r > 0 else crop) > 0
+    return out
+
+
 def widen_box(box, w: int, h: int, frac: float) -> tuple[int, int, int, int]:
     x1, y1, x2, y2 = box
     dx, dy = frac * (x2 - x1), frac * (y2 - y1)
@@ -86,9 +107,28 @@ def object_distance(z: np.ndarray, bin_m: float) -> float:
     return float(np.median(near)) if len(near) else float(peak)
 
 
+_SOURCES = (SRC_DEPTH, SRC_LOW_DEPTH, SRC_SMALL, SRC_NETWORK, SRC_BOX)   # C++ source codes
+
+
 def cut_out(det: Detection, frame: FrameLevel, disc: np.ndarray,
             cfg: MaskConfig = MaskConfig(), refine: bool = True) -> ObjectMask:
-    """frame: full-resolution level; disc: depth-discontinuity pixels of that frame."""
+    """frame: full-resolution level; disc: depth-discontinuity pixels of that frame.
+    Runs in the C++ core when it is built (same result, without the GIL)."""
+    from ..dtvo import tracking   # lazy: avoids an import cycle
+    if tracking.use_cpp() and det.mask is not None:
+        h, w = frame.depth.shape
+        x1, y1, x2, y2 = widen_box(det.box, w, h, cfg.widen)
+        m, src, z0, cov = tracking._core.cut_out(
+            det.mask.view(np.uint8), frame.depth, frame.valid.view(np.uint8),
+            None if disc is None else disc.view(np.uint8), (y1, y2, x1, x2), True, refine,
+            cfg.min_depth_coverage, cfg.bin_m, cfg.extent_m, cfg.extent_sigma, cfg.core_erode_px,
+            cfg.leash_px, cfg.min_keep_ratio, cfg.close_px, cfg.margin_px)
+        return ObjectMask(m.view(bool), _SOURCES[src], z0, cov)
+    return _cut_out_py(det, frame, disc, cfg, refine)
+
+
+def _cut_out_py(det: Detection, frame: FrameLevel, disc: np.ndarray,
+                cfg: MaskConfig = MaskConfig(), refine: bool = True) -> ObjectMask:
     h, w = frame.depth.shape
     x1, y1, x2, y2 = widen_box(det.box, w, h, cfg.widen)
     roi = (slice(y1, y2), slice(x1, x2))
@@ -99,16 +139,21 @@ def cut_out(det: Detection, frame: FrameLevel, disc: np.ndarray,
         net = np.zeros((h, w), bool)
         bx1, by1, bx2, by2 = det.box
         net[by1:by2, bx1:bx2] = True
-    fallback = _grow(net, cfg.margin_px)
+    nbox = _bbox(net)
+    fallback = _morph_local(net, cfg.margin_px, nbox, erode=False)
     n_net = int(net.sum())
-    coverage = float(frame.valid[net].mean()) if n_net else 0.0
+    if n_net:
+        nb = (slice(nbox[0], nbox[1]), slice(nbox[2], nbox[3]))
+        coverage = float(frame.valid[nb][net[nb]].mean())
+    else:
+        coverage = 0.0
 
     if not refine:
         return ObjectMask(fallback, SRC_NETWORK if det.mask is not None else SRC_BOX, 0.0, coverage)
     if n_net == 0 or coverage < cfg.min_depth_coverage:
         return ObjectMask(fallback, SRC_LOW_DEPTH, 0.0, coverage)
 
-    core = cv2.erode(net.astype(np.uint8), _disk(cfg.core_erode_px)) > 0
+    core = _morph_local(net, cfg.core_erode_px, nbox, erode=True)
     core &= frame.valid
     if core.sum() < 20:
         core = net & frame.valid
@@ -124,7 +169,7 @@ def cut_out(det: Detection, frame: FrameLevel, disc: np.ndarray,
     sizes = np.bincount(lab.ravel(), minlength=n)
     keep = (hits >= np.maximum(30, 0.05 * sizes))
     keep[0] = False
-    grown_roi = keep[lab] & _grow(net, cfg.leash_px)[roi]
+    grown_roi = keep[lab] & _morph_local(net, cfg.leash_px, nbox, erode=False)[roi]
 
     if grown_roi.sum() < cfg.min_keep_ratio * n_net:
         return ObjectMask(fallback, SRC_SMALL, z0, coverage)
@@ -134,4 +179,4 @@ def cut_out(det: Detection, frame: FrameLevel, disc: np.ndarray,
                                  _disk(cfg.close_px)) > 0
     out = np.zeros((h, w), bool)
     out[roi] = grown_roi
-    return ObjectMask(_grow(out, cfg.margin_px), SRC_DEPTH, z0, coverage)
+    return ObjectMask(_morph_local(out, cfg.margin_px, (y1, y2, x1, x2), erode=False), SRC_DEPTH, z0, coverage)

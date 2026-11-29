@@ -4,6 +4,9 @@
     yoloe_text  YOLOE-11s-seg, open vocabulary, told what to look for (TEXT_PROMPT)
     yoloe_pf    YOLOE-11s-seg-pf, prompt-free, names objects from a built-in
                 4,585-name vocabulary
+    coco_fast   YOLO11n-seg, COCO weights, 320 px input, OpenVINO on the CPU (~18 ms/frame on
+                an i7-13650HX vs ~100 ms for coco on the CPU): for devices without a GPU
+    coco_fast_int8  coco_fast quantized to INT8 (scripts/quantize_yolo.py, NNCF post-training)
 
 Every mode returns the same Detection records (box, class, score, rough mask, prior,
 track ID), so everything downstream is detector-agnostic. Track IDs come from our
@@ -22,9 +25,11 @@ from .priors import prior_for
 
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 
-MODES = ("coco", "yoloe_text", "yoloe_pf")
+MODES = ("coco", "yoloe_text", "yoloe_pf", "coco_fast", "coco_fast_int8")
+FAST_MODEL, FAST_IMGSZ = "yolo11n-seg", 320
 MODE_LABELS = {"coco": "COCO YOLO11s-seg", "yoloe_text": "YOLOE text prompt",
-               "yoloe_pf": "YOLOE prompt-free"}
+               "yoloe_pf": "YOLOE prompt-free", "coco_fast": "COCO YOLO11n-seg 320 (OpenVINO CPU)",
+               "coco_fast_int8": "COCO YOLO11n-seg 320 INT8 (OpenVINO CPU)"}
 
 # Things that can move in indoor RGB-D sequences (people, what they carry or push).
 TEXT_PROMPT = ["person", "chair", "office chair", "cardboard box", "box", "balloon", "bag",
@@ -47,6 +52,7 @@ class DetectorConfig:
     iou: float = 0.7                    # NMS overlap
     imgsz: int = 640
     device: str | int = 0               # GPU 0; "cpu" also works
+    ov_threads: int = 0                 # OpenVINO modes: inference threads (0 = DTVO_OV_THREADS or all cores)
 
 
 class Detector:
@@ -55,12 +61,33 @@ class Detector:
             raise ValueError(f"mode must be one of {MODES}")
         self.mode, self.cfg = mode, cfg
         import os
+
+        import cv2
+        n_cv = cv2.getNumThreads()
         from ultralytics import YOLO, YOLOE
+        # Ultralytics' import calls cv2.setNumThreads(0) (for its DataLoader), i.e. one OpenCV
+        # thread for the whole process. cv2.Canny's single-thread path marks slightly different
+        # edges than its multi-thread one (~4 % of frames), so the edges - and the trajectory -
+        # would depend on whether a detector was loaded. Restore the count (see edges.py).
+        cv2.setNumThreads(n_cv)
         cwd = os.getcwd()
         os.chdir(MODELS_DIR)   # Ultralytics downloads weights / the CLIP text encoder into the cwd
         try:
             if mode == "coco":
                 self.model = YOLO("yolo11s-seg.pt")
+            elif mode == "coco_fast":
+                ov = Path(f"{FAST_MODEL}_{FAST_IMGSZ}_openvino_model")
+                if not ov.exists():   # export once: OpenVINO IR at the fixed input size
+                    YOLO(f"{FAST_MODEL}.pt").export(format="openvino", imgsz=FAST_IMGSZ)
+                    Path(f"{FAST_MODEL}_openvino_model").rename(ov)
+                self.model = YOLO(str(MODELS_DIR / ov), task="segment")
+                self.cfg = cfg = DetectorConfig(**{**cfg.__dict__, "imgsz": FAST_IMGSZ, "device": "cpu"})
+            elif mode == "coco_fast_int8":
+                ov = Path(f"{FAST_MODEL}_{FAST_IMGSZ}_int8_openvino_model")
+                if not ov.exists():
+                    raise FileNotFoundError(f"{MODELS_DIR / ov}: run scripts/quantize_yolo.py first")
+                self.model = YOLO(str(MODELS_DIR / ov), task="segment")
+                self.cfg = cfg = DetectorConfig(**{**cfg.__dict__, "imgsz": FAST_IMGSZ, "device": "cpu"})
             elif mode == "yoloe_text":
                 self.model = YOLOE("yoloe-11s-seg.pt")
                 self.model.set_classes(TEXT_PROMPT)
@@ -69,10 +96,32 @@ class Detector:
         finally:
             os.chdir(cwd)
         self.tracker = IoUTracker()
+        self._ov_xml = None
+        if mode in ("coco_fast", "coco_fast_int8"):
+            self._ov_xml = next((MODELS_DIR / ov).glob("*.xml"))
+        self._ov_capped = False
+
+    def _cap_openvino_threads(self):
+        """Recompile the OpenVINO model with a fixed number of inference threads, so YOLO does not
+        take every core from the VO threads running alongside it (same network, same results)."""
+        self._ov_capped = True
+        import os
+        n = self.cfg.ov_threads or int(os.environ.get("DTVO_OV_THREADS", 0))
+        if not n or self._ov_xml is None:
+            return
+        import openvino as ov
+        am = self.model.predictor.model
+        for obj in [am, *vars(am).values()]:
+            if hasattr(obj, "ov_compiled_model"):
+                obj.ov_compiled_model = ov.Core().compile_model(
+                    str(self._ov_xml), "CPU", {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_NUM_THREADS": n})
+                return
 
     def __call__(self, bgr: np.ndarray) -> list[Detection]:
         r = self.model.predict(bgr, conf=self.cfg.conf, iou=self.cfg.iou, imgsz=self.cfg.imgsz,
                                device=self.cfg.device, retina_masks=True, verbose=False)[0]
+        if not self._ov_capped:   # the backend exists only after the first predict
+            self._cap_openvino_threads()
         dets = []
         if r.boxes is not None and len(r.boxes):
             boxes = r.boxes.xyxy.cpu().numpy().round().astype(int)

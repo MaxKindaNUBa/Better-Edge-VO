@@ -40,6 +40,7 @@ if str(PROJECT_ROOT) not in sys.path:  # run as a plain file, not via `python -m
 from src.common.dataset import RGBDSequence  # noqa: E402
 from src.common.dataset_picker import sequences_from_args_or_gui  # noqa: E402
 from src.common.run_dir import RunDir  # noqa: E402
+from src.dtvo.pipeline import prefetched  # noqa: E402
 from src.dtvo.system import DTVO, DTVOConfig  # noqa: E402
 from src.common.video import VideoSink  # noqa: E402
 from src.dtvo.evaluation import Evaluation, evaluate, load_groundtruth, write_tum  # noqa: E402
@@ -91,8 +92,9 @@ def run_sequence(seq_dir: Path, out_dir: Path, args, show: bool):
     vo = DTVO(seq.camera, cfg)
     t0 = time.perf_counter()
     t_video = 0.0
-    for i in range(args.start, end):
-        vo.process(seq[i])
+    # frames are loaded and prepared one or two ahead in a background thread (same results)
+    for i, inp in zip(range(args.start, end), prefetched(vo, (seq[k] for k in range(args.start, end)))):
+        vo.process(inp)
         if not args.no_video:
             tv = time.perf_counter()
             img = tracking_overlay(vo.debug, i, len(vo.keyframes))

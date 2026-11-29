@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import json
 import sys
 import time
@@ -95,6 +96,8 @@ from src.detection.masking import MovingObjectMask  # noqa: E402
 from src.detection.motion_check import MotionCheck, MotionConfig  # noqa: E402
 from src.detection.priors import DEFAULT_PRIOR, SUSPECT_THRESHOLD, is_suspect  # noqa: E402
 from src.dtvo.evaluation import evaluate, load_groundtruth, write_tum  # noqa: E402
+from src.dtvo.frontend_mp import ProcessFrontend, SequenceSource  # noqa: E402
+from src.dtvo.pipeline import prefetched  # noqa: E402
 from src.dtvo.system import BEST_MASKED_TRACK, DTVO, DTVOConfig, best_masked_config  # noqa: E402
 from src.dtvo.visualise import (GRID, INK, MUTED, RUN_COLOURS, TrajectoryPanel, compose_video,  # noqa: E402
                                 plot_evaluation, tracking_overlay)
@@ -224,10 +227,21 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
     t_start = time.perf_counter()
     t0_seq = seq.frames[args.start][0]
 
-    for i in range(args.start, end):
-        raw = seq[i]
+    # masked DTVO's frames are loaded and prepared one or two ahead in a background thread, or
+    # with --mp in worker processes (detector included); same results either way. The plain
+    # baseline processes the same raw frames as before.
+    frontend = None
+    if args.mp:
+        frontend = ProcessFrontend(vo, SequenceSource(str(seq_dir), args.start, end), masker,
+                                   functools.partial(Detector, args.mode, detector.cfg), keep_raw=True)
+        frames = frontend
+    else:
+        frames = prefetched(vo, (seq[k] for k in range(args.start, end)), masker)
+    max_tid = -1
+    for i, inp in zip(range(args.start, end), frames):
+        raw = inp.raw
         ta = time.perf_counter()
-        vo.process(raw, masker)
+        vo.process(inp, masker)
         tb = time.perf_counter()
         if base is not None:
             base.process(raw)
@@ -236,6 +250,7 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
         t_base += tc - tb
 
         dets, masks, split = masker.dets, masker.masks, masker.split
+        max_tid = max([max_tid] + [d.track_id for d in dets])
         kept = {masker.layer_det[j] for j in vo.debug.kept_layers}
         mk = [i in kept for i in range(len(dets))]                    # edges actually left out
         blob_masked = -1 in kept                                      # depth blob layer applied
@@ -309,6 +324,8 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
                 line += f"  | plain DTVO matched {100 * rb.inlier_ratio:.0f}%"
             print(f"{line}  {fps:.1f} fps", flush=True)
     obj_file.close()
+    if frontend is not None:
+        frontend.close()
     if overlay_sink is not None:
         overlay_sink.close()
 
@@ -331,7 +348,8 @@ def run_sequence(seq_dir: Path, out_dir: Path, detector: Detector, args, show: b
             "suspects_per_frame": float(np.mean(acc["n_suspect"])),
             "masked_per_frame": float(np.mean(acc["n_masked"])),
             "masked_tracks": len(acc["masked_ids"]),
-            "tracks_started_all": detector.tracker.created,
+            # (with --mp the detector runs in a worker process; ids are consecutive from 0)
+            "tracks_started_all": max_tid + 1 if args.mp else detector.tracker.created,
             "ms_per_frame": {k: v / n for k, v in acc["ms"].items()},
             "masked_mask_sources": dict(acc["src"]),
             "masked_mask_sources_pct": {k: 100 * v / max(src_total, 1) for k, v in acc["src"].items()},
@@ -636,6 +654,8 @@ def main():
                     help="masked DTVO with the paper's tracking (no 8-bin DT / depth ICP / grid edge selection)")
     ap.add_argument("--no-mapping", action="store_true", help="disable sliding-window optimisation")
     ap.add_argument("--no-weights", action="store_true", help="disable weighted edge alignment")
+    ap.add_argument("--mp", action="store_true",
+                    help="frame preparation + detector in worker processes (faster on multi-core CPUs)")
     ap.add_argument("--no-show", action="store_true", help="don't open the plot window")
     ap.add_argument("--no-video", action="store_true", help="don't write masked_dtvo_video.mp4")
     ap.add_argument("--out-dir", type=Path, default=None, help="parent of the run folder (default results/)")

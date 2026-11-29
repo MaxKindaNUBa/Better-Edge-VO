@@ -115,18 +115,23 @@ class MovingObjectMask:
             u |= m
         return u
 
-    def __call__(self, frame: PreparedFrame, edges: EdgeMap) -> list[tuple[np.ndarray, float]]:
-        t1 = time.perf_counter()
-        dets = self.detector(frame.rgb)
-        t2 = time.perf_counter()
-        disc = depth_discontinuities(frame.full.depth, frame.full.valid, self.ecfg, 0) if dets else None
-        # suspects get the (slower) depth refinement, as in run_detection; with a motion check
-        # every detection may turn out to move, so all of them are refined
-        refine = [self.motion is not None or is_suspect(d.prior) or d.prior >= self.min_prior for d in dets]
-        masks = [cut_out(d, frame.full, disc, self.mcfg, refine=r) for d, r in zip(dets, refine)]
-        t3 = time.perf_counter()
-        split = split_edges(edges, dets, masks)
-        t4 = time.perf_counter()
+    def detect_spec(self) -> dict:
+        """What the frame-only stage needs besides the detector (picklable: a front-end process
+        runs detect_stage with it, see dtvo/frontend_mp.py)."""
+        return {"min_prior": self.min_prior, "ecfg": self.ecfg, "mcfg": self.mcfg,
+                "refine_all": self.motion is not None}
+
+    def detect(self, frame: PreparedFrame, edges: EdgeMap) -> dict:
+        """The frame-only part of a call: detect, cut out with depth, split the edges. Uses no
+        tracking state, so the frame prefetcher can run it ahead (frames in order: the detector
+        keeps track ids). Pass the result to __call__ as `pre`."""
+        return detect_stage(self.detector, frame, edges, **self.detect_spec())
+
+    def __call__(self, frame: PreparedFrame, edges: EdgeMap, pre: dict | None = None) -> list[tuple[np.ndarray, float]]:
+        """pre: detect(frame, edges) if already run (frame prefetcher)."""
+        if pre is None:
+            pre = self.detect(frame, edges)
+        dets, masks, split = pre["dets"], pre["masks"], pre["split"]
         self.dets, self.masks, self.split, self._edges = dets, masks, split, edges
         self.retracked = False
         self._base_logodds = None
@@ -134,7 +139,7 @@ class MovingObjectMask:
         # first pass: last frame's blobs (the mover has shifted a little since: they are grown)
         self.blobs = None if self.motion is None else self.motion.blobs
         self._bridge()
-        self.ms = {"detect": 1000 * (t2 - t1), "mask": 1000 * (t3 - t2), "associate": 1000 * (t4 - t3)}
+        self.ms = dict(pre["ms"])
         return self._layers()
 
     def motion_update(self, frame: PreparedFrame, T_wc: np.ndarray, pose_ok: bool):
@@ -170,3 +175,24 @@ class MovingObjectMask:
     def commit(self, frame: PreparedFrame, T_wc: np.ndarray, ok: bool):
         if self.motion is not None:
             self.motion.commit(frame.levels[self.motion.cfg.level], T_wc, ok)
+
+
+def detect_stage(detector, frame: PreparedFrame, edges: EdgeMap, min_prior: float, ecfg: EdgeConfig,
+                 mcfg: MaskConfig, refine_all: bool) -> dict:
+    """MovingObjectMask.detect: detect, cut out with depth (box 3), split the edges (box 4)."""
+    t1 = time.perf_counter()
+    dets = detector(frame.rgb)
+    t2 = time.perf_counter()
+    disc = depth_discontinuities(frame.full.depth, frame.full.valid, ecfg, 0) if dets else None
+    # suspects get the (slower) depth refinement, as in run_detection; with a motion check
+    # (refine_all) every detection may turn out to move, so all of them are refined
+    refine = [refine_all or is_suspect(d.prior) or d.prior >= min_prior for d in dets]
+    # one cut-out per detection, in parallel (OpenCV / C++ release the GIL); results in order
+    from ..common.pool import pool
+    jobs = [pool().submit(cut_out, d, frame.full, disc, mcfg, refine=r) for d, r in zip(dets, refine)]
+    masks = [j.result() for j in jobs]
+    t3 = time.perf_counter()
+    split = split_edges(edges, dets, masks)
+    t4 = time.perf_counter()
+    return {"dets": dets, "masks": masks, "split": split,
+            "ms": {"detect": 1000 * (t2 - t1), "mask": 1000 * (t3 - t2), "associate": 1000 * (t4 - t3)}}

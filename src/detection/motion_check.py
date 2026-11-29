@@ -120,6 +120,9 @@ class MotionCheck:
         P = np.column_stack([(u - cam.cx) / cam.fx * z, (v - cam.cy) / cam.fy * z, z])
         T = np.linalg.inv(T_wc) @ ref.T_wc                      # reference -> current
         Pc = P @ T[:3, :3].T + T[:3, 3]
+        from ..dtvo import tracking   # lazy: C++ core if built (same result, no np.minimum.at)
+        if tracking.use_cpp():
+            return tracking._core.forward_zbuffer(Pc, float(cam.fx), float(cam.fy), float(cam.cx), float(cam.cy), h, w)
         zc = Pc[:, 2]
         ok = zc > 0.1
         uu = np.round(cam.fx * Pc[ok, 0] / zc[ok] + cam.cx).astype(np.int64)

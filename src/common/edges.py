@@ -22,7 +22,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .memo import IdentityMemo
 from .preprocess import FrameLevel, PreparedFrame, depth_jump_threshold
+
+_MEMO = IdentityMemo()   # depth discontinuities: used by the edge labels and the object masks
 
 EDGE_NONE = 0
 EDGE_DEPTH = 1
@@ -84,7 +87,12 @@ def _adaptive_canny(gray: np.ndarray, inside: np.ndarray,
     # Statistics from real image content only, so the black border can't skew them
     high = float(np.clip(np.percentile(mag[inside], cfg.high_percentile), cfg.min_high, cfg.max_high))
     low = cfg.low_ratio * high
-    # Feed the same gradients to Canny so the thresholds mean exactly what was measured
+    # Feed the same gradients to Canny so the thresholds mean exactly what was measured.
+    # OpenCV's Canny gives the same result for any thread count >= 2, but its single-thread
+    # path marks slightly different pixels (34 of 900 images); results are defined with the
+    # multi-thread one, so never run it with a single OpenCV thread.
+    if cv2.getNumThreads() < 2:
+        cv2.setNumThreads(2)
     edges = cv2.Canny(gx, gy, low, high, L2gradient=True)
     return (edges > 0) & inside, (low, high)
 
@@ -105,7 +113,21 @@ def depth_discontinuities(z: np.ndarray, valid: np.ndarray, cfg: EdgeConfig = Ed
     Comparing pixels 1 and 2 steps apart (the 2-step bridges a one-pixel blur ramp) keeps
     steeply slanted surfaces out: they change a few mm per pixel, an outline jumps tens of cm.
     A max-min spread over a large window cannot tell those two apart. Holes don't count.
+    Computed once per depth image and settings (read-only result).
     """
+    key = (cfg.jump_k, cfg.jump_floor, cfg.min_jump_px, level)
+    got_valid, disc = _MEMO.get(z, key, lambda: (valid, _depth_discontinuities(z, valid, cfg, level)))
+    if got_valid is not valid:   # same depth array with another validity mask: not cached
+        disc = _depth_discontinuities(z, valid, cfg, level)
+    return disc
+
+
+def prime_depth_discontinuities(z: np.ndarray, valid: np.ndarray, cfg: EdgeConfig, level: int, disc: np.ndarray):
+    """Store depth_discontinuities(z, valid, cfg, level) = disc, computed elsewhere (another process)."""
+    _MEMO.get(z, (cfg.jump_k, cfg.jump_floor, cfg.min_jump_px, level), lambda: (valid, disc))
+
+
+def _depth_discontinuities(z: np.ndarray, valid: np.ndarray, cfg: EdgeConfig, level: int) -> np.ndarray:
     # 5x5 median first: the Kinect produces lone pixels 10+ cm off their neighbours, which
     # would otherwise show up as tiny fake jumps. Used for finding jumps only, never as depth.
     zm = cv2.medianBlur(np.where(valid, z, 0.0).astype(np.float32), 5)
@@ -182,7 +204,10 @@ def _split_jump_edges(frame, cfg, mask, labels, u, v, label, depth):
 
 
 def detect_edges_pyramid(frame: PreparedFrame, cfg: EdgeConfig = EdgeConfig()) -> list[EdgeMap]:
-    return [detect_edges(level, cfg) for level in frame.levels]
+    """Edges of every pyramid level, the levels in parallel (shared image pool)."""
+    from .pool import pool
+    jobs = [pool().submit(detect_edges, level, cfg) for level in frame.levels]
+    return [j.result() for j in jobs]
 
 
 def remove_edges(em: EdgeMap, drop: np.ndarray) -> EdgeMap:
