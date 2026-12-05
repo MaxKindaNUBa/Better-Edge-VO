@@ -31,10 +31,10 @@ def network_mask(on, pad=12):
     return cv2.dilate(on.astype(np.uint8), np.ones((2 * pad + 1, 2 * pad + 1), np.uint8)) > 0
 
 
-def test_priors_never_zero_and_people_words():
-    assert prior_for("person") >= 0.8 and prior_for("manager") >= 0.8 and prior_for("Polo Shirt") >= 0.7
-    assert prior_for("crt screen") == DEFAULT_PRIOR > 0
-    assert is_suspect(prior_for("chair")) and not is_suspect(prior_for("monitor"))
+def test_priors_never_zero_and_coco_groups():
+    assert prior_for("person") == 0.8 and prior_for("Sports Ball") == 0.6 and prior_for("tie") == 0.7
+    assert prior_for("dining table") == DEFAULT_PRIOR > 0
+    assert is_suspect(prior_for("chair")) and not is_suspect(prior_for("tv")) and not is_suspect(prior_for("cup"))
 
 
 def test_cut_out_removes_wall_leak():

@@ -1,11 +1,13 @@
 """End-to-end speed with a live detector on the CPU (no cached detections): loading, preparation,
 YOLO, masking, tracking and mapping, as a camera feed would run.
 
-    conda run -n 312ml python scripts/live_bench.py SEQ N [--mode coco_fast|coco]
+    conda run -n 312ml python scripts/live_bench.py SEQ N [--mode coco_fast_int8] [--mp]
+
+Prints fps and the time per frame of each stage (prepare + edges, detection, tracking + mapping);
+their sum is the latency from a frame arriving to its pose.
 """
 import argparse
 import sys
-import hashlib
 import time
 from pathlib import Path
 
@@ -17,13 +19,11 @@ ap.add_argument("seq")
 ap.add_argument("n", type=int)
 ap.add_argument("--mode", default="coco_fast")
 ap.add_argument("--mp", action="store_true", help="front end in worker processes (frontend_mp.py)")
-ap.add_argument("--dump-dets", default=None, help="save each frame's detections (box, score) to this pickle")
 a = ap.parse_args()
 
 import os  # noqa: E402
 
 import cv2  # noqa: E402
-import numpy as np  # noqa: E402
 
 import src.run_benchmark as rb  # noqa: E402
 
@@ -56,45 +56,20 @@ else:
     src = None
 
 
-def _digest(inp):
-    """md5 per part of a frame's input (detections, cut-out masks, edge split, frame, edges)."""
-    def h(*arrs):
-        m = hashlib.md5()
-        for x in arrs:
-            m.update(np.ascontiguousarray(x).tobytes() if isinstance(x, np.ndarray) else repr(x).encode())
-        return m.hexdigest()[:10]
-    p = inp.pre
-    sp = p["split"]
-    return {"dets": h(*[(d.box, d.score, d.class_name, d.prior, d.track_id) for d in p["dets"]],
-                      *[d.mask for d in p["dets"] if d.mask is not None]),
-            "cut": h(*[(m.source, m.z0, m.depth_coverage) for m in p["masks"]], *[m.mask for m in p["masks"]]),
-            "split": h(sp.object_map, sp.edge_object, sp.edges_per_object, sp.scene_tag, sp.n_edges),
-            "frame": h(*[x for l in inp.frame.levels for x in (l.gray, l.depth, l.valid, l.inside)]),
-            "edges": h(*[x for e in inp.edges for x in (e.mask, e.labels, e.uv, e.depth, e.label)])}
-
-
 t = time.perf_counter()
 busy = prep = detect = 0.0
-dumped = []
 stage_ms = {}
 for inp in (src if src is not None else prefetched(vo, (seq[i] for i in range(a.n)), masker)):
     prep += inp.t_prepare + inp.t_edges
     for k, v in inp.pre["ms"].items():
         stage_ms[k] = stage_ms.get(k, 0.0) + v
-    if a.dump_dets:
-        dumped.append(_digest(inp))
     detect += inp.t_detect
     t0 = time.perf_counter()
     vo.process(inp, masker)
     busy += time.perf_counter() - t0
-vo.finish()
 if src is not None:
     src.close()
 wall = time.perf_counter() - t
-if a.dump_dets:
-    import pickle
-    with open(a.dump_dets, "wb") as fh:
-        pickle.dump(dumped, fh)
 stamps, poses = vo.trajectory()
 gt_t, gt_T = load_groundtruth(seq_dir / "groundtruth.txt")
 ate = evaluate(stamps, poses, gt_t, gt_T, fit_body="bonn" in a.seq).ate_rmse

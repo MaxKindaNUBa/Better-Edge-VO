@@ -5,15 +5,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include <xmmintrin.h>
-
-#include <chrono>
-#include <mutex>
-#include <set>
-#include <thread>
-
-#include "pool.hpp"
-
 #include <Eigen/Core>
 
 #include "bind_util.hpp"
@@ -105,44 +96,6 @@ PYBIND11_MODULE(_core, m) {
             out = evaluate_pose(r, d, TT, name, c);
         }
         return track_out(out);
-    });
-
-    m.def("level_energy", [](const py::tuple& ref, const py::tuple& dt, const py::handle& T, const py::dict& cfg,
-                             int level) {
-        Holder H;
-        RefView r = ref_view(H, ref);
-        DTView d = dt_view(H, dt);
-        Mat4 TT = to_mat4(T);
-        TrackCfg c = track_cfg(cfg);
-        py::gil_scoped_release nogil;
-        return level_energy(r, d, TT, c, level, nullptr);
-    });
-
-    // diagnostic: SSE control/status register (bit 15 FTZ, bit 6 DAZ) of the calling thread and of
-    // the threads of both worker pools
-    m.def("fp_state", [] {
-        py::gil_scoped_release nogil;
-        std::mutex mu;
-        std::set<unsigned> pool_csr, dt_csr;
-        auto probe = [&](std::set<unsigned>& out) {
-            return [&](int) {
-                unsigned c = _mm_getcsr() & 0xFFC0;   // control bits only
-                std::lock_guard<std::mutex> lk(mu);
-                out.insert(c);
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            };
-        };
-        dtvo::Pool::get().run(64, probe(pool_csr));
-        dtvo::Pool::dt().run(64, probe(dt_csr));
-        unsigned main_csr = _mm_getcsr() & 0xFFC0;
-        py::gil_scoped_acquire g;
-        return py::make_tuple(main_csr, std::vector<unsigned>(pool_csr.begin(), pool_csr.end()),
-                              std::vector<unsigned>(dt_csr.begin(), dt_csr.end()));
-    });
-
-    // diagnostic: the CPU cache sizes Eigen blocks its matrix products with
-    m.def("eigen_cache_sizes", [] {
-        return py::make_tuple(Eigen::l1CacheSize(), Eigen::l2CacheSize(), Eigen::l3CacheSize());
     });
 
     bind_mapping(m);

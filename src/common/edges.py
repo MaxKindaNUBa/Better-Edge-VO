@@ -47,13 +47,6 @@ class EdgeConfig:
     jump_radius: int = 4            # px at full resolution (halved per level); measured colour-vs-depth
                                     # outline offset on TUM/Bonn: 65-85 % of outline edges within 4 px
     min_jump_px: int = 8            # depth-jump lines shorter than this are noise, not outlines
-    # A4 (Choi et al. 2013 occluding / occluded edges; not in DTVO). An edge on a depth jump is
-    # either on the near surface's outline (occluding: a real 3D edge that moves with the object)
-    # or on the far surface right behind it (occluded: where it appears depends on the viewpoint).
-    # jump_side: occluding jump edges get the near surface's depth and become 3D reference points.
-    # drop_occluded: occluded jump edges are removed altogether (also from the DT map).
-    jump_side: bool = False
-    drop_occluded: bool = False
 
 
 @dataclass
@@ -65,11 +58,6 @@ class EdgeMap:
     depth: np.ndarray       # N float32, metres (0 unless EDGE_DEPTH)
     label: np.ndarray       # N uint8, EDGE_* tag per edge pixel
     thresholds: tuple[float, float]
-
-    @property
-    def reference_uv(self) -> np.ndarray:
-        """Edge pixels usable as 3D reference points."""
-        return self.uv[self.label == EDGE_DEPTH]
 
     def counts(self) -> dict[str, int]:
         return {"total": len(self.label),
@@ -167,40 +155,8 @@ def detect_edges(frame: FrameLevel, cfg: EdgeConfig = EdgeConfig()) -> EdgeMap:
     v, u = np.nonzero(mask)
     label = labels[v, u]
     depth = np.where(label == EDGE_DEPTH, frame.depth[v, u], 0.0).astype(np.float32)
-    if cfg.jump_side or cfg.drop_occluded:
-        mask, labels, u, v, label, depth = _split_jump_edges(frame, cfg, mask, labels, u, v, label, depth)
     return EdgeMap(frame.level, mask, labels, np.column_stack([u, v]).astype(np.int32),
                    depth, label, thresholds)
-
-
-def _split_jump_edges(frame, cfg, mask, labels, u, v, label, depth):
-    """A4: tell occluding (near side) from occluded (far side) depth-jump edges by whether the
-    pixel's own reading is closer to the nearest or the farthest depth around it."""
-    r = max(1, cfg.jump_radius >> frame.level)
-    ker = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
-    z = frame.depth.astype(np.float32)
-    zmin = cv2.erode(np.where(frame.valid, z, np.inf).astype(np.float32), ker)
-    zmax = cv2.dilate(np.where(frame.valid, z, -np.inf).astype(np.float32), ker)
-    jump = label == EDGE_DEPTH_JUMP
-    zj, lo, hi = z[v, u], zmin[v, u], zmax[v, u]
-    known = jump & frame.valid[v, u] & np.isfinite(lo) & np.isfinite(hi)
-    near = known & ((zj - lo) <= (hi - zj))
-    far = known & ~near
-    if cfg.jump_side:
-        label = label.copy()
-        label[near] = EDGE_DEPTH
-        depth = depth.copy()
-        depth[near] = lo[near]
-        labels = labels.copy()
-        labels[v[near], u[near]] = EDGE_DEPTH
-    if cfg.drop_occluded and far.any():
-        mask = mask.copy()
-        mask[v[far], u[far]] = False
-        labels = labels.copy()
-        labels[v[far], u[far]] = EDGE_NONE
-        keep = ~far
-        u, v, label, depth = u[keep], v[keep], label[keep], depth[keep]
-    return mask, labels, u, v, label, depth
 
 
 def detect_edges_pyramid(frame: PreparedFrame, cfg: EdgeConfig = EdgeConfig()) -> list[EdgeMap]:

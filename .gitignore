@@ -4,7 +4,7 @@
 /datasets/
 /results/
 
-# Model weights (mobileclip_blt.ts alone is ~600 MB, over GitHub's 100 MB limit)
+# Model weights (downloaded by Ultralytics, OpenVINO exports, INT8 model)
 /models/
 
 # Python
@@ -19,3 +19,8 @@ __pycache__/
 # C++ core build output (scripts/build_cpp.sh regenerates it)
 /build/
 src/dtvo/_core*.so
+
+# Report and presentation support material (the report PDF and the final deck are tracked)
+/Report_LaTeX_Source/
+/Updated_VR_Project_Report_Template.pdf
+/image.png

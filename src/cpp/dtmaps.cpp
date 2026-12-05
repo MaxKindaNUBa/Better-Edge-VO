@@ -11,8 +11,6 @@
 #include <pybind11/stl.h>
 
 #include <atomic>
-#include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <climits>
 #include <functional>
@@ -287,9 +285,6 @@ void bind_dtmaps(py::module_& m) {
             py::array_t<float> dist, gx, gy, od, ogx, ogy;
             std::vector<uint8_t> zeros;   // per bin: h*w flags
         };
-        auto now = [] { return std::chrono::steady_clock::now(); };
-        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-        auto t0 = now();
         std::vector<Level> L;
         for (auto item : levels) {
             auto t = item.cast<py::tuple>();
@@ -304,8 +299,6 @@ void bind_dtmaps(py::module_& m) {
             if (l.bins > 0) l.od = py::array_t<float>({l.bins, l.h, l.w});
             L.push_back(std::move(l));
         }
-        auto t1 = now();
-        decltype(t1) t2, t3;
         {
             py::gil_scoped_release nogil;
             // squared-distance maps of all levels, (level, bin) after each other; reused between
@@ -384,7 +377,6 @@ void bind_dtmaps(py::module_& m) {
                 }
             }
             run();
-            t2 = now();
             // phase 2: per (level, row chunk) - DT of all edges = minimum over the bins, oriented
             // map of bin k = minimum over bins k - 1, k, k + 1 (exact: DT of a union of edge sets)
             for (size_t li = 0; li < L.size(); ++li) {
@@ -425,10 +417,7 @@ void bind_dtmaps(py::module_& m) {
                 }
             }
             run();
-            t3 = now();
         }
-        if (std::getenv("DTVO_TIMING"))
-            std::fprintf(stderr, "dt_pyramid: alloc %.2f  edt %.2f  combine+grad %.2f ms\n", ms(t0, t1), ms(t1, t2), ms(t2, t3));
         py::list out;
         for (auto& l : L) {
             out.append(py::make_tuple(l.dist, l.bins > 0 ? py::object(l.od) : py::object(py::none())));

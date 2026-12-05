@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import time
 
-import cv2
 import numpy as np
 
 from ..common.edges import EdgeConfig, EdgeMap, depth_discontinuities
@@ -39,18 +38,11 @@ from .priors import SUSPECT_THRESHOLD, is_suspect
 class MovingObjectMask:
     def __init__(self, detector: Detector, min_prior: float = SUSPECT_THRESHOLD,
                  edges: EdgeConfig = EdgeConfig(), mask: MaskConfig = MaskConfig(),
-                 motion: MotionCheck | None = None, retrack_min_edges: int = 300,
-                 bridge_frames: int = 0):
+                 motion: MotionCheck | None = None, retrack_min_edges: int = 300):
         self.detector, self.min_prior = detector, min_prior
         self.ecfg, self.mcfg = edges, mask
         self.motion = motion
         self.retrack_min_edges = retrack_min_edges   # verdict change must move this many edges
-        # B9 (CFP-SLAM / DOT-style mask propagation, not in DTVO): a masked object the detector
-        # misses for a few frames keeps its last mask, shifted by its box motion, for up to
-        # bridge_frames frames (0 = off). Layer index -2 in layer_det.
-        self.bridge_frames = bridge_frames
-        self._seen: dict[int, dict] = {}            # track id -> last masked mask, box centre, velocity, p
-        self.bridged: list[tuple[np.ndarray, float]] = []
         # last frame
         self.dets: list[Detection] = []
         self.masks: list[ObjectMask] = []
@@ -60,7 +52,6 @@ class MovingObjectMask:
         self.split: EdgeSplit | None = None
         self.layer_det: list[int] = []
         self.retracked = False
-        self._base_logodds = None
         self.motion_res = MotionResult()
         self.ms: dict[str, float] = {}
         self._edges: EdgeMap | None = None
@@ -74,40 +65,7 @@ class MovingObjectMask:
         if self.blobs is not None:
             layers.append((self.blobs, self.motion.cfg.blob_prior))
             self.layer_det.append(-1)
-        for m, p in self.bridged:
-            layers.append((m, p))
-            self.layer_det.append(-2)
         return layers
-
-    def _bridge(self):
-        """B9: update the per-track memory with this frame's masked detections and bridge the
-        masked tracks that were missed."""
-        self.bridged = []
-        if self.bridge_frames <= 0:
-            return
-        p_now = [d.prior if self.motion is None else self.motion.p_moving(d.track_id, d.prior) for d in self.dets]
-        present = set()
-        for d, m, p in zip(self.dets, self.masks, p_now):
-            if d.track_id < 0 or p < self.min_prior:
-                continue
-            present.add(d.track_id)
-            c = np.array([(d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2], float)
-            old = self._seen.get(d.track_id)
-            vel = (c - old["c"]) if old is not None and old["age"] == 0 else np.zeros(2)
-            self._seen[d.track_id] = {"mask": m.mask, "c": c, "vel": vel, "p": p, "age": 0}
-        for tid in list(self._seen):
-            if tid in present:
-                continue
-            s = self._seen[tid]
-            s["age"] += 1
-            if s["age"] > self.bridge_frames:
-                del self._seen[tid]
-                continue
-            dx, dy = s["vel"] * s["age"]
-            h, w = s["mask"].shape
-            shifted = cv2.warpAffine(s["mask"].astype(np.uint8), np.float32([[1, 0, dx], [0, 1, dy]]), (w, h),
-                                     flags=cv2.INTER_NEAREST, borderValue=0) > 0
-            self.bridged.append((shifted, s["p"]))
 
     def _union(self, layers) -> np.ndarray:
         u = np.zeros(self._edges.mask.shape, bool)
@@ -134,11 +92,9 @@ class MovingObjectMask:
         dets, masks, split = pre["dets"], pre["masks"], pre["split"]
         self.dets, self.masks, self.split, self._edges = dets, masks, split, edges
         self.retracked = False
-        self._base_logodds = None
         self.motion_res = MotionResult()
         # first pass: last frame's blobs (the mover has shifted a little since: they are grown)
         self.blobs = None if self.motion is None else self.motion.blobs
-        self._bridge()
         self.ms = dict(pre["ms"])
         return self._layers()
 
@@ -148,12 +104,6 @@ class MovingObjectMask:
         t0 = time.perf_counter()
         before = self._union(self._layers())
         first = (self.p_moving, self.masked, self.layer_det, self.blobs)
-        # repeated rounds within one frame (B7) judge again from the evidence before this frame,
-        # so the frame's depth evidence is counted once
-        if self._base_logodds is None:
-            self._base_logodds = dict(self.motion.logodds)
-        else:
-            self.motion.logodds = dict(self._base_logodds)
         lvl = frame.levels[self.motion.cfg.level]
         self.motion_res = self.motion.update(lvl, T_wc, pose_ok, self.dets, [m.mask for m in self.masks],
                                              self._edges.mask.shape)

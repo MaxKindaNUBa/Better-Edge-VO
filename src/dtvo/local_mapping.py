@@ -25,13 +25,12 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from ..common.edges import EDGE_DEPTH, EDGE_DEPTH_JUMP, EdgeMap
-from ..common.preprocess import FrameLevel, PreparedFrame, depth_jump_threshold, kinect_depth_sigma
+from ..common.edges import EdgeMap
+from ..common.preprocess import PreparedFrame, kinect_depth_sigma
 from . import tracking as _tracking
-from .tracking import (N_TYPES, DTMap, RefLevel, TrackConfig, dt_point_jacobian, edge_types, project,
-                       sample_dist, sample_grad,
-                       blocked_points, edge_orientation, grid_select, edge_strength, make_ref_level, project_and_sample,
-                       robust_cost, robust_weight, t_scale)
+from .tracking import (N_TYPES, DTMap, RefLevel, TrackConfig, blocked_points, dt_point_jacobian, edge_orientation,
+                       edge_strength, edge_types, grid_select, huber_cost, huber_weight, make_ref_level, project,
+                       sample_dist, sample_grad)
 from .se3 import inv, orthonormalize, rot_angle_deg, se3_exp, se3_log
 
 
@@ -41,59 +40,15 @@ class MappingConfig:
     iterations: int = 6               # LM iterations per new keyframe
     points_per_kf: int = 3000         # edge pixels per keyframe in the window optimisation
     huber_px: float = 1.5
-    robust: str = "huber"             # A1b: "huber" or "t" (Student-t, scale fitted per optimisation)
-    t_nu: float = 5.0
     outlier_px: float = 5.0
     depth_sigma_scale: float = 2.0    # inflate the Kinect noise model for the depth prior
     propagated_sigma_scale: float = 3.0  # weaker prior for depths propagated from other keyframes
-    use_jump_edges: bool = False      # give depth-jump edges the foreground (nearest) depth
-    jump_radius: int = 3
-    smooth_radius: int = 0            # drop edge depths whose (2r+1)^2 neighbourhood is not smooth
-    smooth_k: float = 3.0             # ... smooth = depth spread <= depth_jump_threshold(z, k)
     marginalise: bool = True
     # Not in the paper: a window optimisation that moves any keyframe further than a camera
     # can plausibly be corrected (the tracked poses are already within a few cm) is undone.
     max_kf_shift_m: float = 0.10
     max_kf_shift_deg: float = 10.0
     enabled: bool = True              # False = tracking only (no window optimisation)
-    # Run each keyframe's mapping (depth propagation + window optimisation + marginalisation) in
-    # a background thread, as the paper's two-thread design does. Tracking keeps using the
-    # keyframe as it was when the job started, and picks up the optimised keyframe when the job
-    # is joined: background_lag frames after the keyframe, or earlier when the next keyframe is
-    # created. The join point depends only on frame counts, so runs stay repeatable; results
-    # differ from the one-after-the-other mode (False) because a few frames track the
-    # not-yet-optimised keyframe. Ignored with B6 static weights (tracking updates them).
-    background: bool = False
-    background_lag: int = 3
-
-
-def edge_depths(em: EdgeMap, lvl: FrameLevel, cfg: MappingConfig) -> np.ndarray:
-    """Depth (m) for every edge pixel of em; 0 where unknown.
-
-    EDGE_DEPTH pixels use their own reading. Edges on a depth discontinuity are object
-    outlines, which move with the occluding (nearer) surface, so with use_jump_edges they
-    take the nearest valid depth within jump_radius.
-    """
-    z = em.depth.astype(np.float32).copy()
-    if cfg.smooth_radius > 0:
-        # Colour and depth outlines are a few pixels apart on the Kinect, so an edge pixel
-        # near a depth step often reads the other surface's depth: keep only smooth spots.
-        r = max(1, cfg.smooth_radius >> lvl.level)
-        ker = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
-        zmax = cv2.dilate(np.where(lvl.valid, lvl.depth, -np.inf).astype(np.float32), ker)
-        zmin = cv2.erode(np.where(lvl.valid, lvl.depth, np.inf).astype(np.float32), ker)
-        u, v = em.uv[:, 0], em.uv[:, 1]
-        spread = zmax[v, u] - zmin[v, u]
-        z[~(spread <= depth_jump_threshold(z, cfg.smooth_k, 0.01))] = 0.0
-    if cfg.use_jump_edges:
-        r = max(1, cfg.jump_radius >> lvl.level)
-        zinf = np.where(lvl.valid, lvl.depth, np.inf).astype(np.float32)
-        zmin = cv2.erode(zinf, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
-        jump = em.label == EDGE_DEPTH_JUMP
-        u, v = em.uv[jump, 0], em.uv[jump, 1]
-        zj = zmin[v, u]
-        z[jump] = np.where(np.isfinite(zj), zj, 0.0)
-    return z
 
 
 def idepth_sigma(z: np.ndarray, scale: float) -> np.ndarray:
@@ -104,8 +59,7 @@ def idepth_sigma(z: np.ndarray, scale: float) -> np.ndarray:
 class Keyframe:
     def __init__(self, kf_id: int, frame_index: int, T_wk: np.ndarray, frame: PreparedFrame,
                  edge_maps: list[EdgeMap], dts: list[DTMap], mcfg: MappingConfig,
-                 tcfg: TrackConfig, rng: np.random.Generator, soft_p: np.ndarray | None = None,
-                 full_edge_maps: list[EdgeMap] | None = None):
+                 tcfg: TrackConfig, rng: np.random.Generator):
         self.id, self.frame_index, self.timestamp = kf_id, frame_index, frame.timestamp
         self.weak = False   # re-anchored after a lost run (pose from the motion model)
         self.T_wk = T_wk.copy()
@@ -117,13 +71,10 @@ class Keyframe:
         em0 = edge_maps[0]
         self.uv = em0.uv
         self.types = edge_types(em0.mask)[em0.uv[:, 1], em0.uv[:, 0]].astype(np.int64)
-        self.theta = edge_orientation(frame.levels[0].gray, em0.uv)   # A1a / A2
-        self.gmag = edge_strength(frame.levels[0].gray, em0.uv)       # A2
-        # B6 static weights of the level-0 edge pixels (1 - P(moving) of softly kept objects)
-        self.static = (np.ones(len(self.uv)) if soft_p is None
-                       else 1.0 - soft_p[self.uv[:, 1], self.uv[:, 0]].astype(np.float64))
+        self.theta = edge_orientation(frame.levels[0].gray, em0.uv)   # oriented DT maps
+        self.gmag = edge_strength(frame.levels[0].gray, em0.uv)       # grid edge selection
         self._shape0 = em0.mask.shape
-        z = edge_depths(em0, frame.levels[0], mcfg)
+        z = em0.depth.astype(np.float32)   # sensor depth (0 = none)
         self.idepth = np.where(z > 0, 1.0 / np.maximum(z, 1e-6), 0.0)
         self.prior_idepth = self.idepth.copy()
         self.prior_sigma = np.where(z > 0, idepth_sigma(z, mcfg.depth_sigma_scale), np.inf)
@@ -139,12 +90,10 @@ class Keyframe:
         for k in range(1, top + 1):
             em = edge_maps[k]
             t = edge_types(em.mask)[em.uv[:, 1], em.uv[:, 0]].astype(np.int64)
-            zk = edge_depths(em, frame.levels[k], mcfg)
-            self._coarse.append(make_ref_level(em.uv, zk, t, frame.levels[k].camera, k, top, tcfg,
-                                               edge_orientation(frame.levels[k].gray, em.uv),
-                                               edge_strength(frame.levels[k].gray, em.uv)))
+            self._coarse.append(make_ref_level(em.uv, em.depth.astype(np.float32), t, frame.levels[k].camera,
+                                               k, top, tcfg, edge_orientation(frame.levels[k].gray, em.uv)))
         self.top = top
-        # A3: depth points per level for the joint edge + depth alignment (outside masked objects)
+        # depth points per level for the joint edge + depth (ICP) alignment (outside masked objects)
         self.icp_P = [None] * (top + 1)
         if tcfg.icp_weight > 0:
             for k, lvl in enumerate(frame.levels[:top + 1]):
@@ -160,29 +109,6 @@ class Keyframe:
                 self.icp_P[k] = np.column_stack([(uu - c.cx) / c.fx * zz, (vv - c.cy) / c.fy * zz, zz])
             for k, ref in enumerate(self._coarse, start=1):
                 ref.icp_P = self.icp_P[k]
-        self._coarse_uv = [edge_maps[k].uv for k in range(1, top + 1)]   # B6: coarse pixel positions
-        # S (plain-vs-masked selection): every edge of the keyframe (sensor depth, not refined by
-        # the window optimisation) for the plain tracker, and the depth level + masked region
-        # for the judge. Own random generator, so the masked pipeline draws the same numbers.
-        self.full_ref = self.sel_level = self.sel_blocked = None
-        if tcfg.select != "off" and full_edge_maps is not None:
-            srng = np.random.default_rng(1_000_003 + kf_id)
-            self.full_ref = []
-            for k, em in enumerate(full_edge_maps[:top + 1]):
-                t = edge_types(em.mask)[em.uv[:, 1], em.uv[:, 0]].astype(np.int64)
-                zk = edge_depths(em, frame.levels[k], mcfg)
-                if k == 0:
-                    has = np.flatnonzero(zk > 0)
-                    if len(has) > tcfg.max_ref_points:
-                        keep = np.zeros(len(zk), bool)
-                        keep[srng.choice(has, tcfg.max_ref_points, replace=False)] = True
-                        zk = np.where(keep, zk, 0.0)
-                self.full_ref.append(make_ref_level(em.uv, zk, t, frame.levels[k].camera, k, top, tcfg,
-                                                    edge_orientation(frame.levels[k].gray, em.uv),
-                                                    edge_strength(frame.levels[k].gray, em.uv)))
-            L = tcfg.select_level
-            self.sel_level = frame.levels[L]
-            self.sel_blocked = dts[L].blocked
         self.select_ba_points()
         self.rebuild_reference()
 
@@ -201,43 +127,10 @@ class Keyframe:
             has = np.sort(self.rng.choice(has, self.tcfg.max_ref_points, replace=False))
         zz = np.zeros_like(z)
         zz[has] = z[has]
-        self.ref0 = make_ref_level(self.uv, zz, self.types, self.cam, 0, self.top, self.tcfg, self.theta,
-                                   self.gmag)
+        self.ref0 = make_ref_level(self.uv, zz, self.types, self.cam, 0, self.top, self.tcfg, self.theta)
         # Reference count per type for the keyframe-selection test (Sec. 5.1)
         self.type_counts = np.bincount(self.ref0.types, minlength=N_TYPES)
         self.ref0.icp_P = self.icp_P[0] if getattr(self, "icp_P", None) else None
-        if self.tcfg.static_weights:
-            self.apply_static()
-
-    # ---------------------------------------------------------------- B6 static weights
-    def apply_static(self):
-        """Hand the static weights to the reference levels (coarse levels: lowest weight of the
-        level-0 pixels under each coarse pixel)."""
-        self.ref0.sw = self.static[self.ref0.idx]
-        img = np.ones(self._shape0, np.float32)
-        img[self.uv[:, 1], self.uv[:, 0]] = self.static
-        h, w = self._shape0
-        for k, ref in enumerate(self._coarse, start=1):
-            if ref.idx is None or not len(ref.idx):
-                continue
-            f = 2 ** k
-            low = cv2.erode(img, np.ones((f + 1, f + 1), np.uint8))
-            uv = self._coarse_uv[k - 1][ref.idx]
-            cu = np.clip(uv[:, 0] * f + f // 2, 0, w - 1)
-            cv = np.clip(uv[:, 1] * f + f // 2, 0, h - 1)
-            ref.sw = low[cv, cu].astype(np.float64)
-
-    def update_static(self, T_cr: np.ndarray, dt0: DTMap):
-        """After a tracked frame: move each visible level-0 point's static weight towards how
-        well it matched (Li & Lee 2017)."""
-        c = self.tcfg
-        ref = self.ref0
-        _, _, _, valid, r = project_and_sample(ref.P, T_cr, dt0, with_grad=False, theta=ref.theta)
-        vis = valid & ~blocked_points(ref.P, T_cr, dt0)
-        g = np.exp(-np.maximum(r[vis] - c.inlier_px, 0.0) ** 2 / (2 * c.static_sigma_px ** 2))
-        i = ref.idx[vis]
-        self.static[i] = (1 - c.static_beta) * self.static[i] + c.static_beta * g
-        self.apply_static()
 
     @property
     def ref_levels(self) -> list[RefLevel]:
@@ -250,11 +143,9 @@ class Keyframe:
 
     def release(self):
         """Drop image data once the keyframe has left the window (only its pose is kept)."""
-        self.dt0 = self._coarse = self.ref0 = None
-        self.static = self._coarse_uv = self.icp_P = None
+        self.dt0 = self._coarse = self.ref0 = self.icp_P = None
         self.uv = self.types = self.theta = self.gmag = self.idepth = self.prior_idepth = self.prior_sigma = None
         self.rays = self.ba_idx = None
-        self.full_ref = self.sel_level = self.sel_blocked = None
 
 
 def propagate_depth(new: Keyframe, window: list[Keyframe]):
@@ -298,7 +189,6 @@ class LocalMapper:
                       "ba_rejected_shift_m": []}
         self.last_rejected = False   # was the last window optimisation undone?
         self._hidden = {}            # (host id, target id) -> points hidden in the target (fixed per optimisation)
-        self._scale = None           # A1b: Student-t scale, fitted once per optimisation
 
     # ------------------------------------------------------------------ public
     def add_keyframe(self, kf: Keyframe):
@@ -308,7 +198,7 @@ class LocalMapper:
         self.window.append(kf)
         if self.cfg.enabled and len(self.window) >= 2:
             marg = self.cfg.marginalise and len(self.window) == self.cfg.window_size + 1
-            if self._cpp_supported():
+            if _tracking.use_cpp():
                 self._cpp_window_step(marg)   # optimise (+ marginalise) in C++
                 kf.rebuild_reference()
                 if marg:
@@ -325,15 +215,12 @@ class LocalMapper:
             old.release()
 
     # ------------------------------------------------------------------ C++ core
-    def _cpp_supported(self) -> bool:
-        return _tracking.use_cpp() and self.cfg.robust == "huber"
-
     def _cpp_window_step(self, marginalise: bool):
         """optimise() (+ marginalise_oldest() if asked) in the C++ core: same statistics, same
         accept / undo rule, same prior; the hidden-point sets of the optimisation are reused by
         the marginalisation, as in the Python code."""
         kfs = self.window
-        items = [(k.id, k.T_wk, k.rays[k.ba_idx], k.theta[k.ba_idx], k.static[k.ba_idx], k.idepth[k.ba_idx],
+        items = [(k.id, k.T_wk, k.rays[k.ba_idx], k.theta[k.ba_idx], k.idepth[k.ba_idx],
                   k.prior_idepth[k.ba_idx], k.prior_sigma[k.ba_idx], _tracking._cpp_dt(k.dt0)) for k in kfs]
         prior = None if self.prior is None else (
             list(self.prior["ids"]), self.prior["H"], self.prior["b"], [self.prior["T0"][i] for i in self.prior["ids"]])
@@ -395,9 +282,6 @@ class LocalMapper:
     def _prior_delta(self, poses: dict[int, np.ndarray]) -> np.ndarray:
         return np.concatenate([se3_log(poses[i] @ inv(self.prior["T0"][i])) for i in self.prior["ids"]])
 
-    def _rcost(self, r):
-        return robust_cost(r, self.cfg.robust, self.cfg.huber_px, self.cfg.t_nu, self._scale)
-
     def _energy(self, kfs, poses, depths, states: dict | None = None) -> float:
         """states: filled with each pair's _pair_state (reused by _build_system at these poses)."""
         E = 0.0
@@ -407,8 +291,8 @@ class LocalMapper:
                     st = self._pair_state(m, n, poses[m.id], poses[n.id], depths[a])
                     if states is not None:
                         states[(m.id, n.id)] = st
-                    E += (self._rcost(self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False, st))
-                          * m.static[m.ba_idx]).sum()   # B6 static weights (all 1 without B6)
+                    E += huber_cost(self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False, st),
+                                    self.cfg.huber_px).sum()
             s = m.prior_sigma[m.ba_idx]
             fin = np.isfinite(s)
             E += 0.5 * np.sum(((depths[a][fin] - m.prior_idepth[m.ba_idx][fin]) / s[fin]) ** 2)
@@ -441,7 +325,7 @@ class LocalMapper:
                 use, r, Jh, Jd = self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], True, st)
                 if not use.any():
                     continue
-                w = robust_weight(r, c.robust, c.huber_px, c.t_nu, self._scale) * m.static[m.ba_idx][use]
+                w = huber_weight(r, c.huber_px)
                 gidx = pts[use]
                 H_dd[gidx] += w * Jd * Jd
                 b_d[gidx] += w * Jd * r
@@ -483,11 +367,6 @@ class LocalMapper:
         free_ids = [k.id for k in kfs[1:]]          # oldest keyframe fixed (gauge)
         poses = {k.id: k.T_wk.copy() for k in kfs}
         depths = [k.idepth[k.ba_idx].copy() for k in kfs]
-        self._scale = None
-        if self.cfg.robust == "t":
-            r = np.concatenate([self._pair_terms(m, n, poses[m.id], poses[n.id], depths[a], False)
-                                for a, m in enumerate(kfs) for n in kfs if n is not m] or [np.zeros(0)])
-            self._scale = t_scale(r[r < self.cfg.outlier_px], self.cfg.t_nu)
         states = {}
         E = self._energy(kfs, poses, depths, states)
         E0, lam = E, 1e-3

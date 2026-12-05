@@ -4,12 +4,11 @@ Every edge pixel gets the index of the object it lies on, or -1 for background.
 Where masks overlap (a person sitting on a chair, a cup in a hand) the most suspicious
 object wins (highest prior), then the smaller, more specific mask.
 
-Scene tags: the prompt-free model also names whole scenes ("workplace", "mall") with
-image-sized masks. A likely-static mask covering more than `scene_area` of the image
-is logged but not painted, otherwise it would claim every background edge.
+Scene tags: a likely-static mask covering more than `scene_area` of the image (a dining
+table filling the view) is logged but not painted, otherwise it would claim every background edge.
 
 X (the project's dynamic edge ratio) is measured here in two versions:
-    X_suspect = edges on suspect objects / all edges     (what step 7 will leave out)
+    X_suspect = edges on suspect objects / all edges     (what masking may leave out)
     X_any     = edges on any object / all edges
 """
 from __future__ import annotations

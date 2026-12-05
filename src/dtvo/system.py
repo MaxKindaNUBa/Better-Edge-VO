@@ -3,8 +3,8 @@
 Per frame:
   box 1  prepare_frame            undistort, depth in metres, 3-level pyramid
   box 2  detect_edges_pyramid     adaptive Canny, every edge kept
-         edge_filter (optional)   drop the edges of moving objects (run_dynamic.py); without
-                                  it this is plain DTVO
+         edge_filter (optional)   drop the edges of moving objects (detection/masking.py);
+                                  without it this is plain DTVO
          build_dt_pyramid         distance-transform map of the current frame
   track  4 motion hypotheses -> weighted coarse-to-fine DT alignment to the reference keyframe
   KF?    Sec. 5.1: > 20 frames, or translation / rotation threshold, or an edge type lost
@@ -20,8 +20,7 @@ deterministic and gives the result the threaded version converges to.
 from __future__ import annotations
 
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -30,8 +29,8 @@ from ..common.dataset import Camera, RawFrame
 from ..common.edges import EDGE_DEPTH, EdgeConfig, EdgeMap, detect_edges_pyramid, remove_edges_pyramid
 from ..common.preprocess import PrepConfig, PreparedFrame, prepare_frame
 from .local_mapping import Keyframe, LocalMapper, MappingConfig
-from .tracking import (N_TYPES, TrackConfig, TrackResult, block_dt_pyramid, build_dt_pyramid, cache_edge_orientation,
-                       depth_consistency, evaluate_pose, image_gradient, track, vertex_normal_maps)
+from .tracking import (N_TYPES, TrackConfig, block_dt_pyramid, build_dt_pyramid, cache_edge_orientation,
+                       image_gradient, track, vertex_normal_maps)
 from .se3 import inv, orthonormalize, rot_angle_deg, scale_motion
 
 
@@ -78,10 +77,9 @@ class DTVOConfig:
     seed: int = 0
 
 
-# Best masked-DTVO tracking found by the benchmark (results/bench/summary.md, config
-# E15_icp0.3_grid4000): orientation-aware DT (A1a, 8 bins) + joint edge + depth ICP term (A3,
-# weight 0.3) + grid edge selection (4000 keyframe edges). The DTVOConfig defaults stay the
-# paper's DTVO, which is the plain baseline.
+# Best masked-DTVO tracking found by the benchmark (results/bench/summary.md, config E15):
+# orientation-aware DT (8 bins) + joint edge + depth ICP term (weight 0.3) + grid edge selection
+# (4000 keyframe edges). The DTVOConfig defaults stay the paper's DTVO, the plain baseline.
 BEST_MASKED_TRACK = {"oriented_bins": 8, "icp_weight": 0.3, "ref_select": "grid", "ref_points": 4000}
 
 
@@ -127,7 +125,7 @@ def prepare_frame_input(raw: RawFrame, camera: Camera, cfg: "DTVOConfig") -> Fra
 
 def frame_maps_needed(t: TrackConfig) -> tuple[bool, bool]:
     """(vertex / normal maps, image gradients): which per-frame maps tracking with t reads."""
-    return t.icp_weight > 0, t.oriented_bins > 0 or t.appearance
+    return t.icp_weight > 0, t.oriented_bins > 0
 
 
 @dataclass
@@ -147,9 +145,6 @@ class FrameRecord:
     weak_kf: bool = False     # keyframe re-anchored after a lost run (pose from the motion model)
     ba_rejected: bool = False  # this keyframe's window optimisation moved a keyframe too far: undone
     too_fast: bool = False    # tracked pose broke the speed limit (treated as lost)
-    selected: str = ""        # S: "" (no selection), "masked" or "plain" (whose pose was kept)
-    sel_cost_masked: float = float("nan")   # S: judge cost of each candidate (nan = not judged)
-    sel_cost_plain: float = float("nan")
 
 
 @dataclass
@@ -188,17 +183,12 @@ class DTVO:
         self.T_good, self.motion_good = np.eye(4), np.eye(4)   # last frame not flagged lost
         self.t_prev = self.t_good = 0.0                         # their timestamps
         self.velocity = np.eye(4)   # motion per frame (speed-limited), for hypotheses and coasting
-        self.retracked = False      # last frame was tracked twice (edge filter's motion check changed the mask)
-        self._soft_p = None         # B6b: P(moving) of softly kept objects in the current frame
         self._frame = None          # last prepared frame
-        # What tracking reads of the current keyframe (pose, reference levels, per-type counts):
-        # a snapshot, so a background mapping job can rewrite the keyframe meanwhile
+        # What tracking reads of the current keyframe (pose, reference levels, per-type counts),
+        # as it was after the keyframe's window optimisation
         self._ref_T_wk = None
         self._ref_levels = None
         self._ref_counts = None
-        self._map_pool: ThreadPoolExecutor | None = None
-        self._map_job: Future | None = None
-        self._map_record: int | None = None   # index of the record of the keyframe being mapped
 
     # ------------------------------------------------------------------------- keyframe snapshot
     def _snapshot_kf(self):
@@ -206,47 +196,16 @@ class DTVO:
         self._ref_levels = list(self.kf.ref_levels)
         self._ref_counts = self.kf.type_counts.copy()
 
-    def _background_mapping(self) -> bool:
-        return self.cfg.mapping.background and not self.cfg.track.static_weights
-
-    def _map_job_run(self, kf: Keyframe) -> float:
-        t0 = time.perf_counter()
-        self.mapper.add_keyframe(kf)
-        return time.perf_counter() - t0
-
-    def _join_mapping(self):
-        """Wait for the background mapping job (if any); tracking then uses the optimised keyframe."""
-        if self._map_job is None:
-            return
-        self.times["mapping"] += self._map_job.result()
-        self._map_job = None
-        self._snapshot_kf()
-        if self._map_record is not None and self._map_record < len(self.records):
-            self.records[self._map_record].ba_rejected = self.mapper.last_rejected
-        self._map_record = None
-
-    def finish(self):
-        """Complete pending background work (called by trajectory())."""
-        self._join_mapping()
-
     # -------------------------------------------------------------------------
-    def _new_keyframe(self, T_wc, frame, edge_maps, dts, full_edge_maps=None) -> Keyframe:
-        self._join_mapping()   # the previous keyframe's job first (it uses self.rng, the window)
+    def _new_keyframe(self, T_wc, frame, edge_maps, dts) -> Keyframe:
         kf = Keyframe(len(self.keyframes), self.frame_index, T_wc, frame, edge_maps, dts,
-                      self.cfg.mapping, self.cfg.track, self.rng,
-                      soft_p=self._soft_p if self.cfg.track.static_weights else None,
-                      full_edge_maps=full_edge_maps)
+                      self.cfg.mapping, self.cfg.track, self.rng)
         self.keyframes[kf.id] = kf
         self.kf = kf
-        if self._background_mapping():
-            self._snapshot_kf()          # tracking reads this until the job is joined
-            if self._map_pool is None:
-                self._map_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mapping")
-            self._map_job = self._map_pool.submit(self._map_job_run, kf)
-            self._map_record = len(self.records)   # this keyframe's frame record comes next
-        else:
-            self.times["mapping"] += self._map_job_run(kf)
-            self._snapshot_kf()
+        t0 = time.perf_counter()
+        self.mapper.add_keyframe(kf)   # depth propagation + window optimisation + marginalisation
+        self.times["mapping"] += time.perf_counter() - t0
+        self._snapshot_kf()
         return kf
 
     def _need_keyframe(self, res, frames_since: int) -> bool:
@@ -286,18 +245,6 @@ class DTVO:
         edges to anchor a keyframe, give back the least likely movers (lowest prior first;
         objects at or above unmask_below_prior, e.g. people, are never given back)."""
         layers = layers or []
-        # B6b: layers below soft_below are kept (their edges stay), remembered as P(moving) per
-        # pixel so a new keyframe starts their points with a low static weight
-        t = self.cfg.track
-        self._soft_p = None
-        if t.static_weights and t.soft_below > 0:
-            soft = [l for l in layers if l[1] < t.soft_below]
-            # kept in place as empty masks, so layer indices (FrameDebug.kept_layers) still match
-            layers = [(np.zeros_like(m), p) if p < t.soft_below else (m, p) for m, p in layers]
-            if soft:
-                self._soft_p = np.zeros(edge_maps[0].mask.shape, np.float32)
-                for m, p in soft:
-                    self._soft_p[m] = np.maximum(self._soft_p[m], p)
         kept = list(range(len(layers)))
 
         def apply(kept):
@@ -319,42 +266,10 @@ class DTVO:
         dropped = None if drop is None else edge_maps[0].mask & drop
         return filtered, dropped, drop, kept, len(layers) - len(kept), support
 
-    def _select(self, res_m: TrackResult, frame: PreparedFrame, all_edges, dts, hyps):
-        """S: track the frame again with every edge (plain DTVO against the keyframe's unmasked
-        points) and keep whichever pose the depth check prefers. Returns (result, record info)."""
-        t = self.cfg.track
-        self._sel_force_kf = False
-        weak = res_m.lost or res_m.inlier_ratio < t.select_weak_ratio
-        if t.select == "weak" and not weak:
-            return res_m, ("", float("nan"), float("nan"))
-        t0 = time.perf_counter()
-        tp = replace(t, icp_weight=0.0, static_weights=False)
-        dts_p = build_dt_pyramid(all_edges, frame.levels, t.oriented_bins, t.appearance, False)
-        res_p = track(self.kf.full_ref, dts_p, hyps, tp)
-        L = t.select_level
-        costs, _ = depth_consistency(self.kf.sel_level, self.kf.sel_blocked, frame.levels[L], dts[L].blocked,
-                                     [res_m.T_cr, res_p.T_cr], t)
-        cm, cp = costs if costs is not None else (float("nan"), float("nan"))
-        if res_p.lost and not res_m.lost:
-            plain = False
-        elif res_m.lost and not res_p.lost:
-            plain = True
-        else:
-            plain = costs is not None and cp < (1.0 - t.select_margin) * cm
-        self.times["selection"] = self.times.get("selection", 0.0) + time.perf_counter() - t0
-        if not plain:
-            return res_m, ("masked", cm, cp)
-        # plain pose; its match ratio / lost flag, but the per-type matches of the (masked)
-        # keyframe points at that pose, which the keyframe test compares with their counts
-        ev = evaluate_pose(self._ref_levels[0], dts[0], res_p.T_cr, res_p.hypothesis, t)
-        self._sel_force_kf = t.select_kf and weak and not res_p.lost
-        return TrackResult(res_p.T_cr, res_p.inlier_ratio, ev.type_inliers, res_p.energy,
-                           "plain:" + res_p.hypothesis, res_p.lost), ("plain", cm, cp)
-
     def prepare_input(self, raw: RawFrame, edge_filter: EdgeFilter | None = None) -> FrameInput:
         """Frame-only work: undistort + pyramid, edges on every level, the edge filter's
         detection stage (if it has one), and the per-frame maps the tracker will read (depth
-        normals for A3, image gradients for A1a / A2; cached per frame, see common/memo.py)."""
+        normals for the ICP term, image gradients for the oriented DT; cached per frame)."""
         return self.detect_input(self.prepare_frame_input(raw), edge_filter)
 
     def prepare_frame_input(self, raw: RawFrame) -> FrameInput:
@@ -395,8 +310,7 @@ class DTVO:
 
         def masked_inputs(layers):
             maps, drp, region, kpt, n_un, sup = self._filter_edges(all_edges, layers)
-            d = build_dt_pyramid(maps, frame.levels, self.cfg.track.oriented_bins, self.cfg.track.appearance,
-                                 self.cfg.track.icp_weight > 0)
+            d = build_dt_pyramid(maps, frame.levels, self.cfg.track.oriented_bins, self.cfg.track.icp_weight > 0)
             if region is not None and self.cfg.track.occlusion_mask:
                 # keyframe points hidden behind the removed objects are left out (tracking.py)
                 block_dt_pyramid(d, region, self.cfg.track.mask_margin_px)
@@ -411,7 +325,7 @@ class DTVO:
             edge_maps, dropped, drop_region, kept, n_unmasked, support, dts = masked_inputs(layers)
         else:
             support = self._support(edge_maps)
-            dts = build_dt_pyramid(edge_maps, frame.levels, self.cfg.track.oriented_bins, self.cfg.track.appearance,
+            dts = build_dt_pyramid(edge_maps, frame.levels, self.cfg.track.oriented_bins,
                                    self.cfg.track.icp_weight > 0)
         n_masked = 0 if dropped is None else int(dropped.sum())
         can_anchor = self._can_anchor(support)
@@ -424,14 +338,10 @@ class DTVO:
                    too_fast=False):
             self.records.append(FrameRecord(frame.timestamp, kf_id, T_kc, ratio, hyp, lost, is_kf, n_edges,
                                             n_masked, support[0], n_unmasked, refused, weak, ba_rejected,
-                                            too_fast, *sel_info))
-
-        sel_info = ("", float("nan"), float("nan"))
-        self._sel_force_kf = False
-        full = all_edges if edge_filter is not None and self.cfg.track.select != "off" else None
+                                            too_fast))
 
         if self.kf is None:  # RGB-D: no initialisation needed, first frame = first keyframe
-            kf = self._new_keyframe(np.eye(4), frame, edge_maps, dts, full)
+            kf = self._new_keyframe(np.eye(4), frame, edge_maps, dts)
             record(kf.id, np.eye(4), 1.0, "init", False, True, weak=not can_anchor)
             self.debug = FrameDebug(frame.rgb, edge_maps[0].mask, None, None, frame.levels[0].camera,
                                     1.0, False, True, dropped, kept)
@@ -442,8 +352,6 @@ class DTVO:
 
         # Sec. 4.2: constant / no / half / double motion hypotheses
         prev, motion = self.T_prev, self.velocity
-        if self._map_job is not None and self.frame_index - self.kf.frame_index >= self.cfg.mapping.background_lag:
-            self._join_mapping()
         T_kw = self._ref_T_wk
         hyps = {name: inv(prev @ scale_motion(motion, s)) @ T_kw
                 for name, s in (("constant", 1.0), ("none", 0.0), ("half", 0.5), ("double", 2.0))}
@@ -451,24 +359,20 @@ class DTVO:
         res = track(self._ref_levels, dts, hyps, self.cfg.track)
         self.times["tracking"] += time.perf_counter() - t3
         T_wc = orthonormalize(T_kw @ inv(res.T_cr))
-        self.retracked = False
         motion_update = getattr(edge_filter, "motion_update", None)
         if motion_update is not None:
             # Step 8 (motion check): the filter judges with this pose what actually moves; if
             # its verdict changes the mask, track again with the new mask.
             c = self.cfg.keyframe
-            for _ in range(max(1, self.cfg.track.motion_iters)):   # B7: > 1 round
-                moved = inv(self.T_good) @ T_wc
-                dt_good = frame.timestamp - self.t_good
-                pose_ok = (not res.lost and res.inlier_ratio >= c.suspect_ratio
-                           and np.linalg.norm(moved[:3, 3]) <= c.max_speed_mps * dt_good
-                           and rot_angle_deg(moved[:3, :3]) <= c.max_turn_dps * dt_good)
-                tf = time.perf_counter()
-                new_layers = motion_update(frame, T_wc, pose_ok)
-                self.times["edge filter"] += time.perf_counter() - tf
-                if new_layers is None:
-                    break
-                self.retracked = True
+            moved = inv(self.T_good) @ T_wc
+            dt_good = frame.timestamp - self.t_good
+            pose_ok = (not res.lost and res.inlier_ratio >= c.suspect_ratio
+                       and np.linalg.norm(moved[:3, 3]) <= c.max_speed_mps * dt_good
+                       and rot_angle_deg(moved[:3, :3]) <= c.max_turn_dps * dt_good)
+            tf = time.perf_counter()
+            new_layers = motion_update(frame, T_wc, pose_ok)
+            self.times["edge filter"] += time.perf_counter() - tf
+            if new_layers is not None:
                 edge_maps, dropped, drop_region, kept, n_unmasked, support, dts = masked_inputs(new_layers)
                 n_masked = 0 if dropped is None else int(dropped.sum())
                 can_anchor = self._can_anchor(support)
@@ -477,10 +381,6 @@ class DTVO:
                 res = track(self._ref_levels, dts, hyps, self.cfg.track)
                 self.times["tracking"] += time.perf_counter() - t3
                 T_wc = orthonormalize(T_kw @ inv(res.T_cr))
-                self.motion_rounds = getattr(self, "motion_rounds", 0) + 1
-        if full is not None and self.kf.full_ref is not None:
-            res, sel_info = self._select(res, frame, all_edges, dts, hyps)
-            T_wc = orthonormalize(T_kw @ inv(res.T_cr))
         self.debug = FrameDebug(frame.rgb, edge_maps[0].mask, self._ref_levels[0].P, res.T_cr,
                                 frame.levels[0].camera, res.inlier_ratio, False, False, dropped, kept)
 
@@ -513,19 +413,15 @@ class DTVO:
             self.frame_index += 1
             return coasted
 
-        if self.cfg.track.static_weights and not lost:
-            self.kf.update_static(res.T_cr, dts[0])   # B6: points that keep matching stay trusted
         frames_since = self.frame_index - self.kf.frame_index
-        want_kf = lost or self._sel_force_kf or self._need_keyframe(res, frames_since)
+        want_kf = lost or self._need_keyframe(res, frames_since)
         if want_kf and can_anchor:
             # Re-anchoring after a lost run: start from the coasted pose (what the lost frames
             # got), not from the alignment that was just judged unreliable -> no jump.
-            kf = self._new_keyframe(coasted if lost else T_wc, frame, edge_maps, dts, full)
+            kf = self._new_keyframe(coasted if lost else T_wc, frame, edge_maps, dts)
             kf.weak = lost
             self.debug.is_keyframe = True
-            # refined by the window optimisation (unless the step was rejected); in background
-            # mode the pose the keyframe was created with (the optimised one comes at the join)
-            T_wc = self._ref_T_wk
+            T_wc = self._ref_T_wk   # refined by the window optimisation (unless the step was rejected)
             record(kf.id, np.eye(4), res.inlier_ratio, res.hypothesis, lost, True, weak=lost,
                    ba_rejected=self.mapper.last_rejected, too_fast=too_fast)
         else:
@@ -542,7 +438,6 @@ class DTVO:
 
     def trajectory(self) -> tuple[np.ndarray, list[np.ndarray]]:
         """Final poses: every frame expressed through its (window-optimised) keyframe."""
-        self.finish()
         stamps = np.array([r.timestamp for r in self.records])
         poses = [self.keyframes[r.kf_id].T_wk @ r.T_kc for r in self.records]
         return stamps, poses

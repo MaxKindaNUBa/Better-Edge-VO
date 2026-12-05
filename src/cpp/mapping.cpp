@@ -7,9 +7,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <map>
 
 #include "bind_util.hpp"
@@ -23,17 +20,12 @@ using namespace dtvo_py;
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-double T_energy = 0, T_build = 0, T_schur = 0;
-inline double since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-
 struct KF {
     int64_t id;
     Mat4 T_wk;
     int n = 0;                 // window points (ba_idx)
     const double* rays;        // n*3
     const double* theta;       // n
-    const double* stat;        // n (B6 static weights, 1 without B6)
     const double* prior_d;     // n
     const double* prior_s;     // n (inf = no prior)
     std::vector<double> d;     // inverse depths (current estimate)
@@ -145,7 +137,7 @@ public:
             const KF& m = kfs[a];
             PairState s = pair_state(a, b, poses, depths);
             double e = 0;
-            for (int i = 0; i < m.n; ++i) e += huber_c(residual(a, b, s, i), cfg.huber_px) * m.stat[i];
+            for (int i = 0; i < m.n; ++i) e += huber_c(residual(a, b, s, i), cfg.huber_px);
             part[p] = e;
             st[a * K + b] = std::move(s);
         });
@@ -215,7 +207,7 @@ public:
             Jh.tail<3>() = Pw.cross(jw);
             Vec3 xr = R_nm * Vec3(x[0], x[1], x[2]);
             double Jd = -j3.dot(xr) / (dd * dd);
-            double w = huber_w(r, cfg.huber_px) * m.stat[i];
+            double w = huber_w(r, cfg.huber_px);
             c.g.push_back(off + i);
             c.hdd.push_back(w * Jd * Jd);
             c.bd.push_back(w * Jd * r);
@@ -320,7 +312,7 @@ public:
 }  // namespace
 
 void bind_mapping(py::module_& m) {
-    // kfs: list of (id, T_wk, rays n x 3, theta n, static n, idepth n, prior_idepth n, prior_sigma n, dt)
+    // kfs: list of (id, T_wk, rays n x 3, theta n, idepth n, prior_idepth n, prior_sigma n, dt)
     // prior: None | (ids, H, b, [T0...]); cfg: dict; marginalise: bool
     m.def("window_step", [](const py::list& kf_list, const py::object& prior_obj, const py::dict& c, bool marginalise) {
         Holder H;
@@ -334,12 +326,11 @@ void bind_mapping(py::module_& m) {
             k.n = (int)rays.shape(0);
             k.rays = rays.data();
             k.theta = H.ptr<double>(t[3]);
-            k.stat = H.ptr<double>(t[4]);
-            const double* d0 = H.ptr<double>(t[5]);
+            const double* d0 = H.ptr<double>(t[4]);
             k.d.assign(d0, d0 + k.n);
-            k.prior_d = H.ptr<double>(t[6]);
-            k.prior_s = H.ptr<double>(t[7]);
-            k.dt = dt_view(H, t[8].cast<py::tuple>());
+            k.prior_d = H.ptr<double>(t[5]);
+            k.prior_s = H.ptr<double>(t[6]);
+            k.dt = dt_view(H, t[7].cast<py::tuple>());
             kfs.push_back(std::move(k));
         }
         Prior prior;
@@ -373,21 +364,15 @@ void bind_mapping(py::module_& m) {
             }
             // ---- optimise
             Window::States states;
-            T_energy = T_build = T_schur = 0;
-            auto tw = Clock::now();
             E = W.energy(poses, depths, &states);
-            T_energy += since(tw);
             E0 = E;
             double lam = 1e-3;
             int F = (int)K - 1;
             for (int it = 0; it < cfg.iterations; ++it) {
-                auto tb = Clock::now();
                 Window::System S = W.build(poses, depths, &states, -1);
                 W.add_prior(S.H_pp, S.b_p, poses);
-                T_build += since(tb);
                 bool accepted = false;
                 for (int t = 0; t < 4; ++t) {
-                    auto ts = Clock::now();
                     Eigen::VectorXd Hdd = S.H_dd * (1 + lam);
                     Hdd.array() += 1e-9;
                     Eigen::MatrixXd Hpp = S.H_pp;
@@ -408,11 +393,8 @@ void bind_mapping(py::module_& m) {
                         for (size_t i = 0; i < depths[a].size(); ++i)
                             nd[a][i] = std::max(depths[a][i] + dd[S.offs[a] + (int)i], 1e-3);
                     }
-                    T_schur += since(ts);
                     Window::States ns;
-                    auto te = Clock::now();
                     double E_new = W.energy(np, nd, &ns);
-                    T_energy += since(te);
                     if (E_new < E) {
                         poses = std::move(np);
                         depths = std::move(nd);
@@ -426,9 +408,6 @@ void bind_mapping(py::module_& m) {
                 }
                 if (!accepted) break;
             }
-            if (std::getenv("DTVO_TIMING"))
-                std::fprintf(stderr, "window_step: energy %.1f  build %.1f  schur %.1f ms (window %zu, points %d)\n",
-                             T_energy, T_build, T_schur, K, (int)depths[0].size() * (int)K);
             double shift_deg = 0;
             for (size_t a = 0; a < K; ++a) {
                 shift_m = std::max(shift_m, (poses[a].block<3, 1>(0, 3) - kfs[a].T_wk.block<3, 1>(0, 3)).norm());

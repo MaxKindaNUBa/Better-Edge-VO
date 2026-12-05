@@ -61,7 +61,6 @@ class MotionConfig:
     llr_static: float = -1.0
     logodds_clip: tuple = (-3.0, 6.0)   # lower bound: a still person starts moving -> masked within ~1 frame
     blobs: bool = True              # f. mask unclaimed appeared blobs at all
-    blob_from: str = "appeared"     # f. B7 variant "changed": blobs from any depth change, not only "now in front"
     min_blob_px: int = 200          # f. appeared blob (check level, ~0.25 % of the image)
     blob_claim: float = 0.5         # f. blob mostly inside a detection -> that detection's business
     blob_margin_px: int = 4         # f. growth of a blob mask (full-resolution px)
@@ -190,8 +189,7 @@ class MotionCheck:
                 L += c.llr_static
             self.logodds[d.track_id] = float(np.clip(L, lo, hi))
         # f. appeared blobs nobody claims
-        src = changed if c.blob_from == "changed" else appeared
-        n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(src.astype(np.uint8), connectivity=8)
+        n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(appeared.astype(np.uint8), connectivity=8)
         blobs = np.zeros((h, w), bool)
         for b in range(1, n_lab if c.blobs else 1):
             if stats[b, cv2.CC_STAT_AREA] < c.min_blob_px:

@@ -1,17 +1,11 @@
-"""Object detector front-end: one class, three interchangeable models.
+"""Object detector front-end: YOLO11 instance segmentation with COCO weights, three variants.
 
-    coco        YOLO11s-seg, COCO weights, 80 fixed classes
-    yoloe_text  YOLOE-11s-seg, open vocabulary, told what to look for (TEXT_PROMPT)
-    yoloe_pf    YOLOE-11s-seg-pf, prompt-free, names objects from a built-in
-                4,585-name vocabulary
-    coco_fast   YOLO11n-seg, COCO weights, 320 px input, OpenVINO on the CPU (~18 ms/frame on
-                an i7-13650HX vs ~100 ms for coco on the CPU): for devices without a GPU
+    coco            YOLO11s-seg, 640 px (GPU, or ~100 ms/frame on the CPU): accuracy runs
+    coco_fast       YOLO11n-seg, 320 px input, OpenVINO on the CPU (~15 ms/frame on an i7-13650HX)
     coco_fast_int8  coco_fast quantized to INT8 (scripts/quantize_yolo.py, NNCF post-training)
 
-Every mode returns the same Detection records (box, class, score, rough mask, prior,
-track ID), so everything downstream is detector-agnostic. Track IDs come from our
-own IoU tracker rather than Ultralytics' trackers: ByteTrack returned no IDs for
-YOLOE, and one tracker for all three modes keeps the comparison fair.
+Every mode returns the same Detection records (box, class, score, rough mask, prior, track ID).
+Track IDs come from our own IoU tracker (Hungarian matching on box overlap).
 """
 from __future__ import annotations
 
@@ -25,15 +19,10 @@ from .priors import prior_for
 
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 
-MODES = ("coco", "yoloe_text", "yoloe_pf", "coco_fast", "coco_fast_int8")
+MODES = ("coco", "coco_fast", "coco_fast_int8")
 FAST_MODEL, FAST_IMGSZ = "yolo11n-seg", 320
-MODE_LABELS = {"coco": "COCO YOLO11s-seg", "yoloe_text": "YOLOE text prompt",
-               "yoloe_pf": "YOLOE prompt-free", "coco_fast": "COCO YOLO11n-seg 320 (OpenVINO CPU)",
+MODE_LABELS = {"coco": "COCO YOLO11s-seg", "coco_fast": "COCO YOLO11n-seg 320 (OpenVINO CPU)",
                "coco_fast_int8": "COCO YOLO11n-seg 320 INT8 (OpenVINO CPU)"}
-
-# Things that can move in indoor RGB-D sequences (people, what they carry or push).
-TEXT_PROMPT = ["person", "chair", "office chair", "cardboard box", "box", "balloon", "bag",
-               "backpack", "suitcase", "ball", "umbrella", "door", "cart", "dog", "cat"]
 
 
 @dataclass
@@ -64,14 +53,14 @@ class Detector:
 
         import cv2
         n_cv = cv2.getNumThreads()
-        from ultralytics import YOLO, YOLOE
+        from ultralytics import YOLO
         # Ultralytics' import calls cv2.setNumThreads(0) (for its DataLoader), i.e. one OpenCV
         # thread for the whole process. cv2.Canny's single-thread path marks slightly different
         # edges than its multi-thread one (~4 % of frames), so the edges - and the trajectory -
         # would depend on whether a detector was loaded. Restore the count (see edges.py).
         cv2.setNumThreads(n_cv)
         cwd = os.getcwd()
-        os.chdir(MODELS_DIR)   # Ultralytics downloads weights / the CLIP text encoder into the cwd
+        os.chdir(MODELS_DIR)   # Ultralytics downloads weights into the cwd
         try:
             if mode == "coco":
                 self.model = YOLO("yolo11s-seg.pt")
@@ -88,11 +77,6 @@ class Detector:
                     raise FileNotFoundError(f"{MODELS_DIR / ov}: run scripts/quantize_yolo.py first")
                 self.model = YOLO(str(MODELS_DIR / ov), task="segment")
                 self.cfg = cfg = DetectorConfig(**{**cfg.__dict__, "imgsz": FAST_IMGSZ, "device": "cpu"})
-            elif mode == "yoloe_text":
-                self.model = YOLOE("yoloe-11s-seg.pt")
-                self.model.set_classes(TEXT_PROMPT)
-            else:
-                self.model = YOLOE("yoloe-11s-seg-pf.pt")
         finally:
             os.chdir(cwd)
         self.tracker = IoUTracker()
@@ -159,9 +143,8 @@ class _Track:
 
 @dataclass
 class IoUTracker:
-    """Frame-to-frame box matching (Hungarian on IoU). Class names are ignored on purpose:
-    the prompt-free model calls the same person "manager" in one frame and "researcher"
-    in the next. A track survives `max_missed` frames without a match."""
+    """Frame-to-frame box matching (Hungarian on IoU); class names are ignored. A track survives
+    `max_missed` frames without a match."""
     min_iou: float = 0.3
     max_missed: int = 10
     tracks: list[_Track] = field(default_factory=list)
