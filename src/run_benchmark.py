@@ -76,12 +76,15 @@ class Spec:
 
 
 E15 = dict(track=BEST_MASKED_TRACK)
+# R0-R4 run on the Python path, as when the report's results were made (before the C++ core):
+# that reproduces them byte for byte; the C++ core rounds slightly differently.
+PY = dict(cpp=False)
 CONFIGS: dict[str, Spec] = {
-    "R0_plain": Spec(mask=False, occlusion=False, motion=False, blobs=False, note="plain DTVO, all edges"),
-    "R1_prior": Spec(occlusion=False, motion=False, blobs=False, note="mask by class prior only"),
-    "R2_prior_occ": Spec(motion=False, blobs=False, note="R1 + occlusion handling"),
-    "R3_motion": Spec(note="R2 + depth motion check (reference for comparisons)"),
-    "R4_motion_noblobs": Spec(blobs=False, note="R3 without depth blobs (ablation)"),
+    "R0_plain": Spec(mask=False, occlusion=False, motion=False, blobs=False, **PY, note="plain DTVO, all edges"),
+    "R1_prior": Spec(occlusion=False, motion=False, blobs=False, **PY, note="mask by class prior only"),
+    "R2_prior_occ": Spec(motion=False, blobs=False, **PY, note="R1 + occlusion handling"),
+    "R3_motion": Spec(**PY, note="R2 + depth motion check (reference for comparisons)"),
+    "R4_motion_noblobs": Spec(blobs=False, **PY, note="R3 without depth blobs (ablation)"),
     "E15_icp0.3_grid4000": Spec(cpp=False, **E15, note="final: R3 + 8-direction DT + ICP 0.3 + grid 4000, Python"),
     "E15_cpp": Spec(cpp=True, **E15, note="final, C++ core"),
     "E15_cpp_fast": Spec(cpp=True, det="coco_fast", **E15, note="final, C++ core, YOLO11n-320 CPU detector"),

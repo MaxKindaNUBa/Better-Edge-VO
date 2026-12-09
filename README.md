@@ -27,6 +27,12 @@ scripts/
   live_bench.py            live CPU speed and per-stage latency
 ```
 
+Documents in the repository root: `Better_Edge_VO_Report.pdf` (final report),
+`Better_Edge_VO_Final_Presentation.pdf` (final presentation), `Better_Edge_VO_Demo_Video.mp4`
+(75 s demo of the final system on four sequences), `Better_Edge_VO_Live_Demo.mp4` (the clip the
+presentation's demo slide opens; keep it next to the PDF), `Better_Edge_VO_Final_Review.pptx` and
+`VR eng ppt-3.pdf` (review decks).
+
 Not tracked (see `.gitignore`): `datasets/`, `models/`, `results/`, `output_videos/`, `papers/`.
 
 ## Setup

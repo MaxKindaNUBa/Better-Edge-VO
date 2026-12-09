@@ -60,6 +60,7 @@ class Detector:
         # would depend on whether a detector was loaded. Restore the count (see edges.py).
         cv2.setNumThreads(n_cv)
         cwd = os.getcwd()
+        MODELS_DIR.mkdir(exist_ok=True)   # not in git: a fresh clone has no models/ yet
         os.chdir(MODELS_DIR)   # Ultralytics downloads weights into the cwd
         try:
             if mode == "coco":
